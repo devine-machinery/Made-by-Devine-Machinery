@@ -108,7 +108,7 @@ private fun efficiencyUnit(mode:Int)=unit(mode).replace("/s","/J")
                         Line("Select any workloads · "+selected.size+" selected")
                         MainActivity.MODES.forEachIndexed { index,name -> TextButton(text=(if(index in selected) "✓  " else "○  ")+name,enabled=!busy&&(index!=12||rt.startsWith("Available")),onClick={selected=if(index in selected)selected-index else selected+index},modifier=Modifier.fillMaxWidth()) }
                         Line("GPU: "+rt)
-                        Line("INT8: "+if(a.dotSupported()) "ARM SDOT available" else "portable fallback")
+                        Line("INT8: "+if(MainActivity.dotSupported()) "ARM SDOT available" else "portable fallback")
                     }
                 }
                 item {
