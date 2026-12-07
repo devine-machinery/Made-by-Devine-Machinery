@@ -1,0 +1,108 @@
+#include <jni.h>
+#include <sched.h>
+#include <arm_neon.h>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <vector>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <condition_variable>
+using Clock = std::chrono::steady_clock;
+static std::atomic<bool> stop_requested{false};
+static std::atomic<uint64_t> sink{0};
+static std::mutex run_mutex;
+
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_devine_clusterbench_MainActivity_allowedCpus(JNIEnv* env, jclass) {
+    cpu_set_t set; CPU_ZERO(&set);
+    std::vector<jint> ids;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0)
+        for (int i=0;i<CPU_SETSIZE;i++) if (CPU_ISSET(i,&set)) ids.push_back(i);
+    auto result=env->NewIntArray(ids.size());
+    if(result && !ids.empty()) env->SetIntArrayRegion(result,0,ids.size(),ids.data());
+    return result;
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_devine_clusterbench_MainActivity_requestStop(JNIEnv*, jclass) {
+    stop_requested.store(true,std::memory_order_relaxed);
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_devine_clusterbench_MainActivity_resetStop(JNIEnv*, jclass) {
+    stop_requested.store(false,std::memory_order_relaxed);
+}
+// result: [completed work units, elapsed ns, error count, cancelled]
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray mask,jint ms,jint mode) {
+    std::lock_guard<std::mutex> serial(run_mutex);
+    const int n=env->GetArrayLength(mask);
+    jlong out[4]={0,0,0,0};
+    if(n<1 || n>CPU_SETSIZE || ms<1000 || ms>60000 || mode<0 || mode>1) {out[2]=1;}
+    else {
+        std::vector<jint> cpus(n);
+        env->GetIntArrayRegion(mask,0,n,cpus.data());
+        std::vector<uint64_t> counts(n,0);
+        std::vector<std::thread> threads;
+        std::atomic<int> errors{0};
+        std::mutex gate; std::condition_variable cv;
+        int ready=0; bool go=false;
+        Clock::time_point start,deadline;
+        for(int i=0;i<n;i++) {
+            try { threads.emplace_back([&,i]{
+                cpu_set_t one; CPU_ZERO(&one);
+                bool ok=cpus[i]>=0 && cpus[i]<CPU_SETSIZE;
+                if(ok) {
+                    CPU_SET(cpus[i],&one);
+                    ok=sched_setaffinity(0,sizeof(one),&one)==0;
+                    cpu_set_t actual; CPU_ZERO(&actual);
+                    ok=ok && sched_getaffinity(0,sizeof(actual),&actual)==0 &&
+                       CPU_COUNT(&actual)==1 && CPU_ISSET(cpus[i],&actual);
+                }
+                if(!ok) errors.fetch_add(1);
+                {std::unique_lock<std::mutex> lock(gate); ++ready; cv.notify_all(); cv.wait(lock,[&]{return go;});}
+                if(errors.load()!=0 || stop_requested.load()) return;
+                uint64_t count=0;
+                if(mode==0) {
+                    uint64_t a=17+i,b=23+i,c=31+i,d=47+i;
+                    while(!stop_requested.load(std::memory_order_relaxed) && Clock::now()<deadline) {
+                        for(int k=0;k<4096;k++) {
+                            a=(a^(a>>13))*0x9e3779b97f4a7c15ULL;
+                            b=(b^(b>>17))*0xbf58476d1ce4e5b9ULL;
+                            c=(c^(c>>19))*0x94d049bb133111ebULL;
+                            d=(d^(d>>11))*0xd6e8feb86659fd93ULL;
+                        }
+                        count+=4096;
+                    }
+                    sink.fetch_xor(a^b^c^d,std::memory_order_relaxed);
+                } else {
+                    float32x4_t a=vdupq_n_f32(0.1f+i*0.001f), b=vdupq_n_f32(0.2f),
+                        c=vdupq_n_f32(0.3f),d=vdupq_n_f32(0.4f);
+                    auto m=vdupq_n_f32(0.99997f), x=vdupq_n_f32(0.000017f);
+                    while(!stop_requested.load(std::memory_order_relaxed) && Clock::now()<deadline) {
+                        for(int k=0;k<4096;k++) {
+                            a=vfmaq_f32(x,a,m); b=vfmaq_f32(x,b,m);
+                            c=vfmaq_f32(x,c,m); d=vfmaq_f32(x,d,m);
+                        }
+                        // Compiler barrier keeps all four independent SIMD chains live.
+                        asm volatile("" : "+w"(a),"+w"(b),"+w"(c),"+w"(d));
+                        count+=4096;
+                    }
+                    float value=vaddvq_f32(vaddq_f32(vaddq_f32(a,b),vaddq_f32(c,d)));
+                    uint32_t bits; std::memcpy(&bits,&value,sizeof(bits)); sink.fetch_xor(bits);
+                }
+                if(sched_getcpu()!=cpus[i]) errors.fetch_add(1);
+                counts[i]=count;
+            }); } catch(...) {errors.fetch_add(1); break;}
+        }
+        {std::unique_lock<std::mutex> lock(gate);
+         cv.wait(lock,[&]{return ready==static_cast<int>(threads.size());});
+         start=Clock::now(); deadline=start+std::chrono::milliseconds(ms);go=true;}
+        cv.notify_all();
+        for(auto& t:threads)t.join();
+        out[1]=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+        for(auto c:counts)out[0]+=static_cast<jlong>(c);
+        out[2]=errors.load(); out[3]=stop_requested.load()?1:0;
+    }
+    auto result=env->NewLongArray(4); if(result)env->SetLongArrayRegion(result,0,4,out);return result;
+}
