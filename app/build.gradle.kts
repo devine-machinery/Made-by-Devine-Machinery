@@ -4,7 +4,7 @@ plugins {
 }
 android {
     namespace = "devine.machinery.reverse"
-    compileSdk = 36
+    compileSdk { version = release(37) { minorApiLevel = providers.gradleProperty("sdkMinor").orElse("2").get().toInt() } }
     defaultConfig {
         applicationId = "devine.machinery.reverse"
         minSdk = 24
