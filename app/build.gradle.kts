@@ -4,7 +4,7 @@ plugins {
 }
 android {
     namespace = "devine.machinery.reverse"
-    compileSdk = 37
+    compileSdk = 36
     defaultConfig {
         applicationId = "devine.machinery.reverse"
         minSdk = 24
