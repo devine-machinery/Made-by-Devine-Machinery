@@ -9,12 +9,23 @@
 #include <cstring>
 #include <mutex>
 #include <condition_variable>
+#include <algorithm>
+#include <random>
+#include <numeric>
+#include <cmath>
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
 using Clock = std::chrono::steady_clock;
 static std::atomic<bool> stop_requested{false};
 static std::atomic<uint64_t> sink{0};
 static std::mutex run_mutex;
 struct alignas(64) Counter { std::atomic<uint64_t> value{0}; };
 static Counter live[CPU_SETSIZE];
+std::atomic<uint64_t> gpu_progress{0};
+bool benchStopped(){return stop_requested.load(std::memory_order_relaxed);}
+extern "C" JNIEXPORT jlong JNICALL Java_com_devine_clusterbench_MainActivity_gpuProgress(JNIEnv*,jclass){return gpu_progress.load(std::memory_order_relaxed);}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_devine_clusterbench_MainActivity_dotSupported(JNIEnv*,jclass){return (getauxval(AT_HWCAP)&HWCAP_ASIMDDP)!=0;}
+__attribute__((target("dotprod"))) static uint32_t dot8(const int8_t* a,const int8_t* b){int32x4_t v=vdupq_n_s32(0);for(int x=0;x<256;x+=16)v=vdotq_s32(v,vld1q_s8(a+x),vld1q_s8(b+x));return static_cast<uint32_t>(vaddvq_s32(v));}
 extern "C" JNIEXPORT jlong JNICALL Java_com_devine_clusterbench_MainActivity_progress(JNIEnv*,jclass) {uint64_t total=0; for(auto& c:live)total+=c.value.load(std::memory_order_relaxed);return static_cast<jlong>(total);}
 
 extern "C" JNIEXPORT jintArray JNICALL
@@ -41,7 +52,7 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
     std::lock_guard<std::mutex> serial(run_mutex);
     const int n=env->GetArrayLength(mask);
     jlong out[4]={0,0,0,0};
-    if(n<1 || n>CPU_SETSIZE || ms<1000 || ms>60000 || mode<0 || mode>5) {out[2]=1;}
+    if(n<1 || n>CPU_SETSIZE || ms<1000 || ms>60000 || mode<0 || mode>11) {out[2]=1;}
     else {
         for(auto& c:live)c.value.store(0,std::memory_order_relaxed);
         std::vector<jint> cpus(n);
@@ -64,7 +75,17 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                        CPU_COUNT(&actual)==1 && CPU_ISSET(cpus[i],&actual);
                 }
                 std::vector<uint64_t> mem;
-                if(ok && mode>=2) {try { const size_t bytes[]={32768,524288,8388608,33554432}; mem.resize(bytes[mode-2]/8);for(size_t k=0;k<mem.size();++k)mem[k]=(k+1)*0x9e3779b97f4a7c15ULL; } catch(...) {ok=false;}}
+                if(ok && mode>=2 && mode<=5) {try { const size_t bytes[]={32768,524288,8388608,33554432}; mem.resize(bytes[mode-2]/8);for(size_t k=0;k<mem.size();++k)mem[k]=(k+1)*0x9e3779b97f4a7c15ULL; } catch(...) {ok=false;}}
+                std::vector<uint32_t> chain;
+                if(ok && mode>=6 && mode<=9) {try{
+                    const size_t bytes[]={32768,524288,8388608,33554432};
+                    size_t n=bytes[mode-6]/64;
+                    chain.resize(n*16);std::vector<uint32_t> order(n);std::iota(order.begin(),order.end(),0);
+                    std::mt19937 rng(12345);std::shuffle(order.begin(),order.end(),rng);
+                    for(size_t x=0;x<n;x++)chain[order[x]*16]=order[(x+1)%n]*16;
+                }catch(...){ok=false;}}
+                uint32_t latencyStart=0;
+                if(ok && mode>=6 && mode<=9){const volatile uint32_t* links=chain.data();for(size_t x=0;x<chain.size()/16;x++)latencyStart=links[latencyStart];}
                 if(!ok) errors.fetch_add(1);
                 {std::unique_lock<std::mutex> lock(gate); ++ready; cv.notify_all(); cv.wait(lock,[&]{return go;});}
                 if(errors.load()!=0 || stop_requested.load()) return;
@@ -97,7 +118,7 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                     float value=vaddvq_f32(vaddq_f32(vaddq_f32(a,b),vaddq_f32(c,d)));
                     uint32_t bits; std::memcpy(&bits,&value,sizeof(bits)); sink.fetch_xor(bits);
                 }
-                else {
+                else if(mode<=5) {
                     size_t pos=0; uint64x2_t a=vdupq_n_u64(0),b=a,c=a,d=a;
                     while(!stop_requested.load(std::memory_order_relaxed) && Clock::now()<deadline) {
                         for(size_t k=0;k<4096;k+=8) {
@@ -110,6 +131,39 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                         count+=32768;live[i].value.store(count,std::memory_order_relaxed);
                     }
                     sink.fetch_xor(vaddvq_u64(vaddq_u64(vaddq_u64(a,b),vaddq_u64(c,d))),std::memory_order_relaxed);
+                }
+                else if(mode<=9) {
+                    uint32_t p=latencyStart; const volatile uint32_t* links=chain.data();
+                    // A single dependent randomized load chain, 64 byte stride.
+                    while(!benchStopped() && Clock::now()<deadline){
+                        for(int x=0;x<4096;x++)p=links[p];
+                        count+=4096;live[i].value.store(count,std::memory_order_relaxed);
+                    }sink.fetch_xor(p,std::memory_order_relaxed);
+                } else if(mode==10) {
+                    alignas(16) int8_t a[256],b[256];
+                    for(int x=0;x<256;x++){a[x]=static_cast<int8_t>((x*37+i)%255-127);b[x]=static_cast<int8_t>((x*17+11)%255-127);}
+                    uint64_t acc=0;bool hw=(getauxval(AT_HWCAP)&HWCAP_ASIMDDP)!=0;
+                    while(!benchStopped() && Clock::now()<deadline){
+                        for(int t=0;t<128;t++){
+                            a[t]=static_cast<int8_t>((static_cast<uint8_t>(a[t])+1)%127);
+                            asm volatile("" : : "r"(a),"r"(b) : "memory");
+                            if(hw)acc+=dot8(a,b);
+                            else {int32_t sum=0;for(int x=0;x<256;x++)sum+=int32_t(a[x])*int32_t(b[x]);acc+=static_cast<uint32_t>(sum);}
+                        }
+                        count+=128*256;live[i].value.store(count,std::memory_order_relaxed);
+                    }sink.fetch_xor(acc,std::memory_order_relaxed);
+                } else {
+                    // Atomic physics: hydrogenic 1s orbital quadrature, in atomic units.
+                    // Integrand r^2 |R_1s|^2 = 4 r^2 exp(-2r), expectation of r.
+                    double total=0;uint64_t cursor=0;
+                    while(!benchStopped() && Clock::now()<deadline){
+                        for(int x=0;x<1024;x++){
+                            double r=(double((cursor++ + i*31)%65536)+0.5)*(24.0/65536.0);
+                            double density=4.0*r*r*std::exp(-2.0*r);
+                            total+=r*density*(24.0/65536.0);
+                        }
+                        count+=1024;live[i].value.store(count,std::memory_order_relaxed);
+                    }uint64_t bits;std::memcpy(&bits,&total,sizeof(bits));sink.fetch_xor(bits,std::memory_order_relaxed);
                 }
                 if(sched_getcpu()!=cpus[i]) errors.fetch_add(1);
                 counts[i]=count;

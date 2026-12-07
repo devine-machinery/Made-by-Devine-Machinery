@@ -31,8 +31,8 @@ object BenchUi {
 
 private fun JSONObject.num(key:String)=optDouble(key,Double.NaN)
 private fun fmt(n:Double)=if(n.isFinite()) String.format(Locale.US,"%.2f",n) else "N/A"
-private fun unit(mode:Int)=if(mode>=2) "MB/s" else "Munit/s"
-private fun efficiencyUnit(mode:Int)=if(mode>=2) "MB/J" else "Munit/J"
+private fun unit(mode:Int)=when(mode){in 2..5->"MB/s";in 6..9->"Mloads/s";10->"MMAC/s";11->"Msamples/s";12->"Mpaths/s";else->"Munit/s"}
+private fun efficiencyUnit(mode:Int)=unit(mode).replace("/s","/J")
 
 @Composable private fun Panel(content:@Composable ColumnScope.()->Unit) {
     Card(modifier=Modifier.fillMaxWidth(),insideMargin=PaddingValues(16.dp)) {
@@ -50,7 +50,13 @@ private fun efficiencyUnit(mode:Int)=if(mode>=2) "MB/J" else "Munit/J"
 
 @Composable private fun Screen(a:MainActivity) {
     val topology=remember(a){a.groups().joinToString("\n"){it.name+" · "+it.cpus.joinToString(", ")}}
+    var selected by remember { mutableStateOf(setOf(0)) }
     var mode by remember { mutableIntStateOf(0) }
+    var history by remember { mutableStateOf(a.history.toList()) }
+    var past by remember { mutableStateOf<JSONObject?>(null) }
+    var log by remember { mutableStateOf(a.logs.toList()) }
+    var progress by remember { mutableStateOf(0f) }
+    var rt by remember { mutableStateOf(a.rtStatus) }
     var duration by remember { mutableIntStateOf(1) }
     var scope by remember { mutableIntStateOf(0) }
     var phase by remember { mutableStateOf(a.phase) }
@@ -62,11 +68,11 @@ private fun efficiencyUnit(mode:Int)=if(mode>=2) "MB/J" else "Munit/J"
     LaunchedEffect(a) {
         while(true) {
             phase=a.phase;busy=a.running;diagnostics=a.diagnostics
-            trace=a.liveTrace.toList();results=a.summaries.toList()
+            trace=a.liveTrace.toList();results=a.summaries.toList();history=a.history.toList();log=a.logs.toList();mode=a.activeMode;rt=a.rtStatus;progress=if(a.planned>0)((a.completed+a.fraction)/a.planned).toFloat().coerceIn(0f,1f) else 0f
             delay(1000)
         }
     }
-    Scaffold(topBar={SmallTopAppBar(title="ClusterBench 0.2")}) { padding ->
+    Scaffold(topBar={SmallTopAppBar(title="ClusterBench 0.3")}) { padding ->
         LazyColumn(modifier=Modifier.fillMaxSize().padding(padding), contentPadding=PaddingValues(horizontal=16.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
             item {
                 Panel {
@@ -80,14 +86,18 @@ private fun efficiencyUnit(mode:Int)=if(mode>=2) "MB/J" else "Munit/J"
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp),modifier=Modifier.fillMaxWidth()) {
                     TextButton(text="Test",onClick={tab=0},modifier=Modifier.weight(1f))
                     TextButton(text="Live",onClick={tab=1},modifier=Modifier.weight(1f))
-                    TextButton(text="Results",onClick={tab=2},modifier=Modifier.weight(1f))
+                    TextButton(text="Results",onClick={tab=2;past=null},modifier=Modifier.weight(1f))
+                    TextButton(text="History",onClick={tab=3},modifier=Modifier.weight(1f))
                 }
             }
             item {
                 Panel {
                     Heading(phase)
+                    val accent=MiuixTheme.colorScheme.primary
+                    Canvas(Modifier.fillMaxWidth().height(8.dp)){drawRect(Color.Gray.copy(alpha=.2f));drawRect(accent,size=androidx.compose.ui.geometry.Size(size.width*progress,size.height))}
+                    Line("${a.completed} / ${a.planned} repeats · ${(progress*100).toInt()}%")
                     if(busy) TextButton(text="Stop",onClick={a.stopRun()},modifier=Modifier.fillMaxWidth())
-                    else TextButton(text="Start benchmark",onClick={a.launch(mode,listOf(10,20,30)[duration],scope);busy=true;tab=1},modifier=Modifier.fillMaxWidth())
+                    else TextButton(text="Start benchmark",enabled=selected.isNotEmpty(),onClick={a.launch(selected.sorted().toIntArray(),listOf(10,20,30)[duration],scope);busy=true;tab=1},modifier=Modifier.fillMaxWidth())
                     if(!busy && results.isNotEmpty()) TextButton(text="Export JSON",onClick={a.export()},modifier=Modifier.fillMaxWidth())
                 }
             }
@@ -95,7 +105,10 @@ private fun efficiencyUnit(mode:Int)=if(mode>=2) "MB/J" else "Munit/J"
                 item {
                     Panel {
                         Heading("Workload")
-                        Choice("Compute / memory footprint",MainActivity.MODES.toList()+"Memory sweep (all 4 sizes)",mode,!busy){mode=it}
+                        Line("Select any workloads · "+selected.size+" selected")
+                        MainActivity.MODES.forEachIndexed { index,name -> TextButton(text=(if(index in selected) "✓  " else "○  ")+name,enabled=!busy&&(index!=12||rt.startsWith("Available")),onClick={selected=if(index in selected)selected-index else selected+index},modifier=Modifier.fillMaxWidth()) }
+                        Line("GPU: "+rt)
+                        Line("INT8: "+if(a.dotSupported()) "ARM SDOT available" else "portable fallback")
                     }
                 }
                 item {
@@ -109,19 +122,28 @@ private fun efficiencyUnit(mode:Int)=if(mode>=2) "MB/J" else "Munit/J"
                 }
             }
             if(tab==1) {
+                item { Panel { Heading("Live log");log.takeLast(15).forEach{Line(it)} } }
+                item { Panel { Heading("DVFS · frequency policies");val policies=remember(a){a.groups().filter{it.name!="All allowed CPUs"}};policies.forEach{group->Line(group.name);val points=trace.mapNotNull{p->val ids=p.optJSONArray("all_cpus")?:return@mapNotNull null;val hz=p.optJSONArray("all_khz")?:return@mapNotNull null;val values=(0 until ids.length()).filter{ids.optInt(it) in group.cpus}.map{hz.optLong(it)}.filter{it>0};if(values.isEmpty())null else JSONObject().put("t",p.num("t")).put("f",values.average()/1000.0)};Plot(points,"t","f",false)};Line("Sampled CPUFreq; no frequency locking.") } }
                 item { Panel { Heading("Live power · W"); Plot(trace,"t","watts",false); Line("Last: "+fmt(trace.lastOrNull()?.num("watts")?:Double.NaN)+" W") } }
-                item { Panel { Heading("Live throughput · "+unit(if(mode==6)2 else mode));Plot(trace,"t","rate",false) } }
+                item { Panel { Heading("Live throughput · "+unit(mode));Plot(trace,"t","rate",false) } }
                 item { Panel { Heading("CPU frequency · MHz");Plot(trace,"t","mhz",false);Line(trace.lastOrNull()?.optJSONArray("cpu_khz")?.toString()?:"Unavailable");Line("Per selected CPU, kHz (0 = unavailable)") } }
                 item { Panel { Heading("Observed DVFS efficiency");Plot(trace,"mhz","efficiency",true);Line("X: mean sampled MHz; Y: incremental efficiency. No frequency lock; gauge lag can distort points.") } }
             }
+            if(tab==3) {
+                item { Panel { Heading("Saved sessions");TextButton(text="Import JSON",enabled=!busy,onClick={a.chooseImport()},modifier=Modifier.fillMaxWidth());if(history.isEmpty())Line("No saved sessions") } }
+                items(history){ h -> Panel { Heading(h.optString("device")+" · "+h.optString("version"));Line(java.text.DateFormat.getDateTimeInstance().format(java.util.Date(h.optLong("timestamp"))));Line("${h.optJSONArray("results")?.length()?:0} results · "+h.optString("status"));TextButton(text="Open results",onClick={past=h;tab=2},modifier=Modifier.fillMaxWidth());TextButton(text="Export session",onClick={a.shareSession(h)},modifier=Modifier.fillMaxWidth()) } }
+            }
             if(tab==2) {
-                items(results) { r ->
-                    val m=r.optInt("mode")
+                val displayed=if(past==null)results else (past?.optJSONArray("results")?.let{arr->(0 until arr.length()).mapNotNull{arr.optJSONObject(it)}}?:emptyList())
+                if(past!=null)item { Panel { Heading("Archived · "+past?.optString("version"));Line("Workload versions may not be comparable");TextButton(text="Back to current results",onClick={past=null},modifier=Modifier.fillMaxWidth()) } }
+                items(displayed) { r ->
+                    val m=r.optInt("mode",-1)
                     Panel {
-                        Heading(r.optString("group")+" · "+MainActivity.MODES[m])
+                        Heading(r.optString("group")+" · "+(MainActivity.MODES.getOrNull(m)?:r.optString("workload","Legacy test")))
                         Text(fmt(r.num("eff"))+" "+efficiencyUnit(m),fontSize=26.sp)
                         Line("Throughput: "+fmt(r.num("rate"))+" "+unit(m)+" / median")
-                        Line("Per core: "+fmt(r.num("rate")/(r.optJSONArray("cpus")?.length()?:1))+" "+unit(m))
+                        if(m!=12)Line("Per core: "+fmt(r.num("rate")/(r.optJSONArray("cpus")?.length()?:1).coerceAtLeast(1))+" "+unit(m))
+                        if(m in 6..9)Line("Dependent load latency: "+fmt(r.num("latency_ns"))+" ns")
                         Line("Range: "+fmt(r.num("rate_min"))+" – "+fmt(r.num("rate_max")))
                         Line("Device: "+fmt(r.num("device_w"))+" W · Idle: "+fmt(r.num("idle_w"))+" W")
                         Line("Increment: "+fmt(r.num("delta_w"))+" W · Gross: "+fmt(r.num("gross_eff"))+" "+efficiencyUnit(m))
@@ -135,6 +157,7 @@ private fun efficiencyUnit(mode:Int)=if(mode>=2) "MB/J" else "Munit/J"
                             }
                         }
                         Plot(points,"mhz","efficiency",true)
+                        if(runs!=null)for(i in 0 until runs.length()){val run=runs.optJSONObject(i)?:continue;val series=run.optJSONArray("trace")?:continue;val pts=(0 until series.length()).mapNotNull{series.optJSONObject(it)};Line("Repeat "+(i+1)+" · "+fmt(run.num("rate"))+" "+unit(m));Plot(pts,"t","watts",false);Plot(pts,"t","rate",false)}
                     }
                 }
             }

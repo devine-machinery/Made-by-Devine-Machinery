@@ -21,6 +21,17 @@ public class MainActivity extends androidx.activity.ComponentActivity {
     static native void requestStop();
     static native void resetStop();
     static native long progress();
+    static native long gpuProgress();
+    static native boolean dotSupported();
+    static native String rayCapability();
+    static native long[] rayRun(int ms,byte[] shader);
+    volatile String rtStatus="Checking Vulkan…";
+    volatile int completed=0, planned=0, activeMode=0;
+    volatile double fraction=0;
+    volatile long stageStart=0;
+    final CopyOnWriteArrayList<String> logs=new CopyOnWriteArrayList<>();
+    final CopyOnWriteArrayList<JSONObject> history=new CopyOnWriteArrayList<>();
+    final androidx.activity.result.ActivityResultLauncher<String[]> importer=registerForActivityResult(new androidx.activity.result.contract.ActivityResultContracts.OpenDocument(), uri->{if(uri!=null)executor.execute(()->importHistory(uri));});
     final ExecutorService executor=Executors.newSingleThreadExecutor();
     volatile boolean cancelled=false, running=false;
     BatteryManager battery; PowerManager power;
@@ -79,9 +90,14 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         battery=getSystemService(BatteryManager.class);power=getSystemService(PowerManager.class);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         refreshDiagnostics();
+        loadHistory();
         BenchUi.attach(this);
+        executor.execute(()->{try{rtStatus=rayCapability();}catch(Throwable e){rtStatus="Unavailable: "+e.getMessage();}});
     }
-    void stopRun(){cancelled=true;requestStop();phase="Stopping…";}
+    void stopRun(){cancelled=true;requestStop();log("Stopping…");}
+    void log(String s){phase=s;logs.add(new java.text.SimpleDateFormat("HH:mm:ss",Locale.US).format(new Date())+"  "+s);while(logs.size()>300)logs.remove(0);}
+    void stage(String s){stageStart=SystemClock.elapsedRealtime();log(s);}
+    void chooseImport(){if(!running)importer.launch(new String[]{"application/json","text/plain","application/octet-stream"});}
     Intent state(){return registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));}
     long property(int key){try{return battery.getLongProperty(key);}catch(Exception e){return Long.MIN_VALUE;}}
     long sysValue(String path){try{return Long.parseLong(read(path));}catch(Exception e){return Long.MIN_VALUE;}}
@@ -141,7 +157,7 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         }
         double mean(double expected){return valid>=5&&valid>=total*0.8&&span>=expected*0.75&&span>0?energy/span:Double.NaN;}
     }
-    static final String[] MODES={"INT64","FP32 NEON","32 KiB / worker","512 KiB / worker","8 MiB / worker","32 MiB / worker"};
+    static final String[] MODES={"INT64","FP32 NEON","32 KiB bandwidth","512 KiB bandwidth","8 MiB bandwidth","32 MiB bandwidth","32 KiB latency","512 KiB latency","8 MiB latency","32 MiB latency","INT8 quantized dot product","Atomic physics · hydrogen 1s","Vulkan Ray Query · path tracing"};
     static double median(List<Double> values){
         if(values.isEmpty())return Double.NaN;
         ArrayList<Double> a=new ArrayList<>(values);Collections.sort(a);int n=a.size();
@@ -187,50 +203,50 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         return all;
     }
     JSONObject runOne(Group g,int mode,int ms,int rep)throws Exception{
-        phase="Stabilizing · "+g.name+" · "+rep+"/3";
+        activeMode=mode;fraction=0;stage("Stabilizing · "+g.name+" · "+MODES[mode]+" · "+rep+"/3");
         Baseline base=idle();if(cancelled)return null;
-        phase="Measuring · "+g.name+" · "+rep+"/3";
+        stage("Measuring · "+g.name+" · "+MODES[mode]+" · "+rep+"/3");
         liveTrace.clear();Sample before=sample();if(unsafe(before))throw new Exception("Charging or thermal limit");
-        FutureTask<long[]> task=new FutureTask<>(()->runNative(g.cpus,ms,mode));
+        FutureTask<long[]> task=new FutureTask<>(()->mode==12?rayRun(ms,shaderBytes()):runNative(g.cpus,ms,mode));
         Thread worker=new Thread(task,"native-launcher");
         Meter meter=new Meter();long t0=SystemClock.elapsedRealtimeNanos();meter.add(before,t0);
         worker.start();boolean invalid=false;long prev=0,last=t0,lastGraph=t0;double sumW=0;int samples=0;
         JSONArray trace=new JSONArray();ArrayList<Double> freqs=new ArrayList<>();
         while(!task.isDone()){
-            Thread.sleep(250);long now=SystemClock.elapsedRealtimeNanos();Sample s=sample();meter.add(s,now);
+            Thread.sleep(250);long now=SystemClock.elapsedRealtimeNanos();fraction=Math.min(.99,(now-t0)/(ms*1e6));Sample s=sample();meter.add(s,now);
             if(unsafe(s)){invalid=true;requestStop();}if(cancelled)requestStop();
             if(Double.isFinite(s.watts)){sumW+=s.watts;samples++;}
             if(now-lastGraph>=900000000L&&!task.isDone()){
-                long cur=progress();long[] f=frequencies(g.cpus);double mhz=meanMHz(f);
+                long cur=mode==12?gpuProgress():progress();long[] f=frequencies(g.cpus);double mhz=meanMHz(f);
                 if(Double.isFinite(mhz))freqs.add(mhz);
                 double dt=(now-last)/1e9,rate=cur>=prev&&prev>0?(cur-prev)/dt/1e6:Double.NaN;
                 double watts=samples>0?sumW/samples:Double.NaN;
                 double delta=watts-base.watts;
                 JSONObject point=new JSONObject();put(point,"t",(now-t0)/1e9);put(point,"rate",rate);put(point,"watts",watts);put(point,"mhz",mhz);
                 put(point,"efficiency",base.stable&&delta>0.15?rate/delta:Double.NaN);
-                point.put("cpu_khz",new JSONArray(f));trace.put(point);liveTrace.add(point);
+                point.put("cpu_khz",new JSONArray(f));int[] all=allowedCpus();point.put("all_cpus",new JSONArray(all));point.put("all_khz",new JSONArray(frequencies(all)));put(point,"temp",s.temp);trace.put(point);liveTrace.add(point);
                 prev=cur;last=now;lastGraph=now;sumW=0;samples=0;
             }
         }
         long[] data=task.get();Sample after=sample();
         if(invalid||unsafe(after))throw new Exception("Charging or thermal limit");
         if(cancelled||data[3]!=0)return null;
-        if(data[2]!=0||data[0]<=0||data[1]<=0)throw new Exception("Affinity or native worker failed: "+g.name);
+        if(data[2]!=0||data[0]<=0||data[1]<=0)throw new Exception("Native worker failed: "+g.name+" code "+data[2]);
         double sec=data[1]/1e9,rate=data[0]/sec/1e6,load=meter.mean(sec),delta=load-base.watts;
         JSONObject j=new JSONObject();j.put("group",g.name);j.put("cpus",new JSONArray(g.cpus));j.put("mode",mode);j.put("repeat",rep);
-        j.put("seconds",sec);j.put("units",data[0]);j.put("power_source",currentSource);j.put("baseline_stable",base.stable);
+        j.put("seconds",sec);j.put("workload",MODES[mode]);if(mode==10)j.put("int8_backend",dotSupported()?"ARM SDOT":"portable");if(mode>=6&&mode<=9)put(j,"latency_ns",data[1]/(double)data[0]);j.put("units",data[0]);j.put("power_source",currentSource);j.put("baseline_stable",base.stable);
         put(j,"rate",rate);put(j,"idle_w",base.watts);put(j,"device_w",load);put(j,"delta_w",delta);
         put(j,"gross_eff",load>0?rate/load:Double.NaN);put(j,"eff",base.stable&&delta>0.15?rate/delta:Double.NaN);
         put(j,"mhz",median(freqs));put(j,"temp_start",before.temp);put(j,"temp_end",after.temp);
         j.put("valid_samples",meter.valid);j.put("total_samples",meter.total);j.put("trace",trace);
-        return j;
+        fraction=1;log("Complete · "+g.name+" · "+fmt(rate)+" M units/s");return j;
     }
     static List<Double> collect(List<JSONObject> runs,String key){
         ArrayList<Double> out=new ArrayList<>();for(JSONObject j:runs){double x=number(j,key);if(Double.isFinite(x))out.add(x);}return out;
     }
     JSONObject summarize(Group g,int mode,List<JSONObject> runs)throws JSONException{
         JSONObject j=new JSONObject();j.put("group",g.name);j.put("cpus",new JSONArray(g.cpus));j.put("mode",mode);j.put("repeats",runs.size());
-        for(String key:new String[]{"rate","idle_w","device_w","delta_w","gross_eff","eff","mhz","temp_end"}){
+        for(String key:new String[]{"rate","idle_w","device_w","delta_w","gross_eff","eff","mhz","temp_end","latency_ns"}){
             List<Double> a=collect(runs,key);put(j,key,a.size()>=2?median(a):Double.NaN);
         }
         List<Double> rates=collect(runs,"rate"),effs=collect(runs,"eff");
@@ -239,30 +255,58 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         if(!effs.isEmpty()){put(j,"eff_min",Collections.min(effs));put(j,"eff_max",Collections.max(effs));}
         JSONArray all=new JSONArray();for(JSONObject r:runs)all.put(r);j.put("runs",all);return j;
     }
-    void launch(int mode,int seconds,int scope){
-        if(running)return;running=true;cancelled=false;resetStop();summaries.clear();liveTrace.clear();
+    byte[] shaderBytes() throws IOException {try(InputStream in=getAssets().open("rt.spv");ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)out.write(b,0,n);return out.toByteArray();}}
+    void launch(int[] selected,int seconds,int scope){
+        if(running||selected.length==0)return;running=true;cancelled=false;resetStop();summaries.clear();liveTrace.clear();logs.clear();completed=0;planned=0;fraction=0;
         executor.execute(()->{
             String finalMessage="Finished";
             try{
                 selectSource();List<Group> groups=plan(scope);if(groups.isEmpty())throw new Exception("CPU affinity unavailable");
                 runOnUiThread(()->refreshDiagnostics());
-                List<Integer> modes=new ArrayList<>();if(mode==6)for(int m=2;m<=5;m++)modes.add(m);else modes.add(mode);
-                for(int m:modes){for(Group g:groups){
-                    if(cancelled)break;
-                    ArrayList<JSONObject> runs=new ArrayList<>();
-                    for(int rep=1;rep<=3&&!cancelled;rep++){JSONObject j=runOne(g,m,seconds*1000,rep);if(j!=null)runs.add(j);}
-                    if(!runs.isEmpty())summaries.add(summarize(g,m,runs));
-                }if(cancelled)break;}
+                for(int m:selected)planned+=3*(m==12?1:m>=6&&m<=9?allowedCpus().length:groups.size());
+                for(int m:selected){
+                    List<Group> target=m==12?Collections.singletonList(new Group("Vulkan GPU",new int[0])):m>=6&&m<=9?plan(1):groups;
+                    if(m==12&&!rtStatus.startsWith("Available")){log("Skipped GPU: "+rtStatus);completed+=3;continue;}
+                    for(Group group:target){
+                        if(cancelled)break;
+                        ArrayList<JSONObject> runs=new ArrayList<>();
+                        for(int rep=1;rep<=3&&!cancelled;rep++){JSONObject result=runOne(group,m,seconds*1000,rep);if(result!=null){runs.add(result);completed++;fraction=0;}}
+                        if(!runs.isEmpty())summaries.add(summarize(group,m,runs));
+                    }if(cancelled)break;
+                }
                 if(cancelled)finalMessage="Stopped";
             }catch(Exception e){requestStop();finalMessage="Stopped: "+e.getMessage();}
-            finally{phase=finalMessage;running=false;}
+            finally{log(finalMessage);if(!summaries.isEmpty())try{storeSession(session(finalMessage));}catch(Exception e){log("History save failed: "+e.getMessage());}running=false;}
         });
     }
-    void export(){try{
-        JSONObject j=new JSONObject();j.put("version","0.2.0");j.put("device",Build.MODEL);j.put("soc",Build.VERSION.SDK_INT>=31?Build.SOC_MODEL:Build.HARDWARE);
-        j.put("power_source","Battery gauge; incremental device estimate, not CPU rail");j.put("results",new JSONArray(summaries));
-        Intent i=new Intent(Intent.ACTION_SEND);i.setType("text/plain");i.putExtra(Intent.EXTRA_TEXT,j.toString(2));startActivity(Intent.createChooser(i,"Export benchmark"));
-    }catch(Exception e){phase=e.toString();}}
+    JSONObject session(String status)throws JSONException{
+        JSONObject j=new JSONObject();j.put("version","0.3.0");j.put("timestamp",System.currentTimeMillis());j.put("status",status);j.put("device",Build.MODEL);j.put("soc",Build.VERSION.SDK_INT>=31?Build.SOC_MODEL:Build.HARDWARE);
+        j.put("build",Build.FINGERPRINT);j.put("power_source","Battery gauge; incremental device estimate, not CPU rail");j.put("results",new JSONArray(summaries));j.put("log",new JSONArray(logs));return j;
+    }
+    File historyDir(){File d=new File(getFilesDir(),"sessions");d.mkdirs();return d;}
+    void loadHistory(){
+        File[] files=historyDir().listFiles((d,n)->n.endsWith(".json"));if(files==null)return;
+        Arrays.sort(files,Comparator.comparingLong(File::lastModified).reversed());history.clear();
+        for(File f:files)try{history.add(new JSONObject(read(f.getAbsolutePath())));}catch(Exception ignored){}
+    }
+    void storeSession(JSONObject j)throws Exception{
+        File d=historyDir(),dest=new File(d,UUID.randomUUID()+".json");
+        android.util.AtomicFile file=new android.util.AtomicFile(dest);FileOutputStream stream=file.startWrite();
+        try{stream.write(j.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));file.finishWrite(stream);}catch(Exception e){file.failWrite(stream);throw e;}
+        history.add(0,j);
+    }
+    void importHistory(android.net.Uri uri){
+        try(InputStream in=getContentResolver().openInputStream(uri);ByteArrayOutputStream out=new ByteArrayOutputStream()){
+            if(in==null)throw new IOException("Cannot open file");byte[] b=new byte[8192];int n;
+            while((n=in.read(b))!=-1){if(out.size()+n>10000000)throw new IOException("JSON too large");out.write(b,0,n);}
+            JSONObject j=new JSONObject(out.toString("UTF-8"));JSONArray list=j.optJSONArray("results");
+            if(list==null||list.length()==0)throw new IOException("No benchmark results");
+            for(int i=0;i<list.length();i++){JSONObject r=list.optJSONObject(i);if(r==null||!r.has("group"))throw new IOException("Invalid result");}
+            if(!j.has("timestamp"))j.put("timestamp",System.currentTimeMillis());j.put("imported",true);storeSession(j);log("Imported history");
+        }catch(Exception e){log("Import failed: "+e.getMessage());}
+    }
+    void export(){try{shareSession(session(phase));}catch(Exception e){log(e.toString());}}
+    void shareSession(JSONObject j){Intent i=new Intent(Intent.ACTION_SEND);i.setType("text/plain");i.putExtra(Intent.EXTRA_TEXT,j.toString());startActivity(Intent.createChooser(i,"Export benchmark"));}
     @Override protected void onStop(){super.onStop();if(running)stopRun();}
     @Override protected void onDestroy(){cancelled=true;requestStop();executor.shutdown();super.onDestroy();}
 }
