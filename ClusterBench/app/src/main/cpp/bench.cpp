@@ -13,6 +13,9 @@ using Clock = std::chrono::steady_clock;
 static std::atomic<bool> stop_requested{false};
 static std::atomic<uint64_t> sink{0};
 static std::mutex run_mutex;
+struct alignas(64) Counter { std::atomic<uint64_t> value{0}; };
+static Counter live[CPU_SETSIZE];
+extern "C" JNIEXPORT jlong JNICALL Java_com_devine_clusterbench_MainActivity_progress(JNIEnv*,jclass) {uint64_t total=0; for(auto& c:live)total+=c.value.load(std::memory_order_relaxed);return static_cast<jlong>(total);}
 
 extern "C" JNIEXPORT jintArray JNICALL
 Java_com_devine_clusterbench_MainActivity_allowedCpus(JNIEnv* env, jclass) {
@@ -38,8 +41,9 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
     std::lock_guard<std::mutex> serial(run_mutex);
     const int n=env->GetArrayLength(mask);
     jlong out[4]={0,0,0,0};
-    if(n<1 || n>CPU_SETSIZE || ms<1000 || ms>60000 || mode<0 || mode>1) {out[2]=1;}
+    if(n<1 || n>CPU_SETSIZE || ms<1000 || ms>60000 || mode<0 || mode>5) {out[2]=1;}
     else {
+        for(auto& c:live)c.value.store(0,std::memory_order_relaxed);
         std::vector<jint> cpus(n);
         env->GetIntArrayRegion(mask,0,n,cpus.data());
         std::vector<uint64_t> counts(n,0);
@@ -59,6 +63,8 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                     ok=ok && sched_getaffinity(0,sizeof(actual),&actual)==0 &&
                        CPU_COUNT(&actual)==1 && CPU_ISSET(cpus[i],&actual);
                 }
+                std::vector<uint64_t> mem;
+                if(ok && mode>=2) {try { const size_t bytes[]={32768,524288,8388608,33554432}; mem.resize(bytes[mode-2]/8);for(size_t k=0;k<mem.size();++k)mem[k]=(k+1)*0x9e3779b97f4a7c15ULL; } catch(...) {ok=false;}}
                 if(!ok) errors.fetch_add(1);
                 {std::unique_lock<std::mutex> lock(gate); ++ready; cv.notify_all(); cv.wait(lock,[&]{return go;});}
                 if(errors.load()!=0 || stop_requested.load()) return;
@@ -72,10 +78,10 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                             c=(c^(c>>19))*0x94d049bb133111ebULL;
                             d=(d^(d>>11))*0xd6e8feb86659fd93ULL;
                         }
-                        count+=4096;
+                        count+=4096; live[i].value.store(count,std::memory_order_relaxed);
                     }
                     sink.fetch_xor(a^b^c^d,std::memory_order_relaxed);
-                } else {
+                } else if(mode==1) {
                     float32x4_t a=vdupq_n_f32(0.1f+i*0.001f), b=vdupq_n_f32(0.2f),
                         c=vdupq_n_f32(0.3f),d=vdupq_n_f32(0.4f);
                     auto m=vdupq_n_f32(0.99997f), x=vdupq_n_f32(0.000017f);
@@ -86,10 +92,24 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                         }
                         // Compiler barrier keeps all four independent SIMD chains live.
                         asm volatile("" : "+w"(a),"+w"(b),"+w"(c),"+w"(d));
-                        count+=4096;
+                        count+=4096; live[i].value.store(count,std::memory_order_relaxed);
                     }
                     float value=vaddvq_f32(vaddq_f32(vaddq_f32(a,b),vaddq_f32(c,d)));
                     uint32_t bits; std::memcpy(&bits,&value,sizeof(bits)); sink.fetch_xor(bits);
+                }
+                else {
+                    size_t pos=0; uint64x2_t a=vdupq_n_u64(0),b=a,c=a,d=a;
+                    while(!stop_requested.load(std::memory_order_relaxed) && Clock::now()<deadline) {
+                        for(size_t k=0;k<4096;k+=8) {
+                            const uint64_t* p=mem.data()+pos+k;
+                            a=vaddq_u64(a,vld1q_u64(p)); b=vaddq_u64(b,vld1q_u64(p+2));
+                            c=vaddq_u64(c,vld1q_u64(p+4)); d=vaddq_u64(d,vld1q_u64(p+6));
+                        }
+                        asm volatile("" : "+w"(a),"+w"(b),"+w"(c),"+w"(d) : "r"(mem.data()) : "memory");
+                        pos+=4096;if(pos==mem.size())pos=0;
+                        count+=32768;live[i].value.store(count,std::memory_order_relaxed);
+                    }
+                    sink.fetch_xor(vaddvq_u64(vaddq_u64(vaddq_u64(a,b),vaddq_u64(c,d))),std::memory_order_relaxed);
                 }
                 if(sched_getcpu()!=cpus[i]) errors.fetch_add(1);
                 counts[i]=count;

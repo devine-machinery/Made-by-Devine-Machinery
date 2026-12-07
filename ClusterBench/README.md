@@ -1,19 +1,11 @@
-# Devine ClusterBench 0.1.0
-
-Android ARM64 benchmark for Qualcomm Snapdragon and compatible ARM64 devices. No root required. Java UI, C++17 NDK.
+# Devine ClusterBench 0.2.0
+Native ARM64 CPU benchmark with Kotlin Compose and Miuix 0.9.5-rc04. Build with JDK 17, Gradle 9.6.0, Android SDK 37, NDK 27.0.12077973, CMake 3.22.1. Run gradle :app:assembleDebug.
 
 ## Protocol
-- Discover allowed CPUs using sched_getaffinity. Group by cpufreq related_cpus (frequency policy, not necessarily a physical cluster). If unavailable, group by capacity + maximum frequency, explicitly marked estimated; otherwise test cores individually. Always offer all allowed CPUs.
-- Each worker is pinned to one logical CPU and its mask checked. A failed affinity invalidates the run.
-- INT64: four independent unsigned xor/shift/multiply chains per work unit. FP32: four independent 128-bit NEON FMA vectors per work unit (16 scalar FMAs, 32 FLOPs). Units are workload-specific; do not compare INT and FP scores directly.
-- Five-second idle baseline preceding each 10/20/30 second load, 250 ms nominal battery sampling. Trapezoidal time-weighted average of valid readings; insufficient coverage gives N/A. No made-up scores.
-- Discharge current in µA and battery voltage in mV: W = -I*V/1e9. Device efficiency = million units/sec divided by device W. Incremental efficiency = million units/sec divided by (load W - idle W); if delta <= 0.15 W, suppress estimate. Munit/J is equivalent to Munit/s/W.
-- Battery power includes screen, RAM, regulators, other CPU activity, etc. Subtraction is only an approximation; direct per-cluster CPU rail power needs supported hardware telemetry or external instrumentation. Android battery readings can be stale or filtered. No frequency locks or thermal bypasses.
-- Stops on charging, battery temperature >=45 C, severe Android thermal status, or when the app leaves foreground. A cancelled or failed run is discarded.
-- Export JSON using Android share sheet.
-
-## Build
-Install JDK 17, Android SDK 35, NDK 27.0.12077973, CMake 3.22.1 and Gradle 8.9. From this directory run gradle :app:assembleDebug. APK: app/build/outputs/apk/debug/app-debug.apk. GitHub Actions also builds and uploads the debug APK.
-
-## Repeatability
-Unplug charger, keep brightness constant, close background apps, and let phone cool before each suite. Repeat each workload at least three times and report median and spread. This initial version tests each detected policy once per suite in discovery order; no automatic cooldown or randomized ordering yet. DVFS remains enabled. Do not compare scores across different workload versions. Run on a real device; emulator power is not meaningful.
+- CPU frequency policies (not guaranteed physical clusters), fallback capacity/max frequency, one pinned worker per selected CPU. Run clusters/all or individual cores or both.
+- INT64 and FP32 NEON workload definitions unchanged, except live counters add some overhead; compare 0.2 scores only. Memory read bandwidth uses 32 KiB, 512 KiB, 8 MiB, 32 MiB per worker, sequential NEON reads. These are footprint probes, not guaranteed isolated cache levels; reported bytes read are logical throughput, not memory controller traffic.
+- 3 repeats per group and workload; idle 5-second windows until three consecutive windows agree within max(0.10 W, 8% of median), up to 45 seconds. Unstable baselines do not produce incremental efficiency. Median and range; at least two valid repeats for aggregate metrics.
+- Current source selected once per suite from BatteryManager, battery/bms sysfs, or averaged current; charging aborts. Battery gauge power is device power, not a CPU rail. No fabricated data.
+- Live trace approximately 1 Hz with per-CPU scaling_cur_freq, throughput, watts and estimated incremental efficiency. Observational frequency/efficiency scatter, not controlled frequency sweep; DVFS remains enabled. Gauge latency, thermal state, CPU frequency sampling and UI overhead affect results. No root or writes to sysfs.
+- Stop on thermal severe, battery >=45 C, charging, background or user stop. Export all completed runs and trace as JSON.
+- Hardware validation required. For true CPU rail power use external instrumentation or supported privileged telemetry.

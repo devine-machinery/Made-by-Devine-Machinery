@@ -18,14 +18,14 @@ jobs:
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           (yes || true) | "$SDKMANAGER" --licenses >/dev/null
-          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+          "$SDKMANAGER" "platforms;android-37" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '9.6.0'
       - run: gradle --no-daemon :app:assembleDebug
         working-directory: ClusterBench
       - uses: actions/upload-artifact@v4
         with:
-          name: Devine-ClusterBench-debug
+          name: Devine-ClusterBench-0.2.0-debug
           path: ClusterBench/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
