@@ -1,5 +1,5 @@
 # Devine ClusterBench 0.2.0
-Native ARM64 CPU benchmark with Kotlin Compose and Miuix 0.9.5-rc04. Build with JDK 17, Gradle 9.6.0, Android SDK 37, NDK 27.0.12077973, CMake 3.22.1. Run gradle :app:assembleDebug.
+Native ARM64 CPU benchmark with Kotlin Compose and Miuix 0.9.5-rc04. Build with JDK 17, Gradle 9.6.0, Android SDK 36, NDK 27.0.12077973, CMake 3.22.1. Run gradle :app:assembleDebug.
 
 ## Protocol
 - CPU frequency policies (not guaranteed physical clusters), fallback capacity/max frequency, one pinned worker per selected CPU. Run clusters/all or individual cores or both.

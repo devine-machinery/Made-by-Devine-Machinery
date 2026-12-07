@@ -1,7 +1,7 @@
 plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.plugin.compose' }
 android {
     namespace 'com.devine.clusterbench'
-    compileSdk 37
+    compileSdk 36
     ndkVersion '27.0.12077973'
     defaultConfig {
         applicationId 'com.devine.clusterbench'

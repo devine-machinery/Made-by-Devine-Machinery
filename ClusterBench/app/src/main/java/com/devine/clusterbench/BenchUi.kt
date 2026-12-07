@@ -49,6 +49,7 @@ private fun efficiencyUnit(mode:Int)=if(mode>=2) "MB/J" else "Munit/J"
 }
 
 @Composable private fun Screen(a:MainActivity) {
+    val topology=remember(a){a.groups().joinToString("\n"){it.name+" · "+it.cpus.joinToString(", ")}}
     var mode by remember { mutableIntStateOf(0) }
     var duration by remember { mutableIntStateOf(1) }
     var scope by remember { mutableIntStateOf(0) }
@@ -72,7 +73,7 @@ private fun efficiencyUnit(mode:Int)=if(mode>=2) "MB/J" else "Munit/J"
                     Text("DEVINE / PERFORMANCE LAB",fontSize=12.sp)
                     Text(Build.MODEL,fontSize=30.sp)
                     Line(if(Build.VERSION.SDK_INT>=31) Build.SOC_MODEL else Build.HARDWARE)
-                    Line(a.groups().joinToString("\n"){it.name+" · "+it.cpus.joinToString(", ")})
+                    Line(topology)
                 }
             }
             item {
