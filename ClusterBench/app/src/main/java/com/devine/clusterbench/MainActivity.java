@@ -23,9 +23,11 @@ public class MainActivity extends Activity {
     final ExecutorService executor=Executors.newSingleThreadExecutor();
     volatile boolean cancelled=false, running=false;
     BatteryManager battery; PowerManager power;
-    LinearLayout root, results; TextView status; Button start, stop, share;
+    LinearLayout root, results; TextView status, telemetry; Button start, stop, share;
     Spinner workload,duration;
     final JSONArray records=new JSONArray();
+    String currentSource="";
+    static final String[] SOURCES={"BatteryManager CURRENT_NOW","/sys/class/power_supply/battery/current_now","/sys/class/power_supply/bms/current_now","BatteryManager CURRENT_AVERAGE"};
     static final int BG=0xff101218, CARD=0xff20242e, INK=0xfff0f2f7, MUTED=0xffaeb7c9, ACCENT=0xffb5c6ff;
     static final String CPU="/sys/devices/system/cpu/";
     static String read(String path) {try{return new String(Files.readAllBytes(new File(path).toPath())).trim();}catch(Exception e){return "";}}
@@ -90,6 +92,10 @@ public class MainActivity extends Activity {
         LinearLayout info=panel();info.addView(text("CPU topology",20,INK));
         for(Group g:groups())info.addView(text(g.name+"  "+Arrays.toString(g.cpus),14,MUTED));
         root.addView(info);
+        LinearLayout diagnostic=panel();diagnostic.addView(text("Power telemetry · v0.1.1",20,INK));
+        telemetry=text("Tap to inspect raw current and voltage.",13,MUTED);diagnostic.addView(telemetry);
+        Button probe=button("Refresh power diagnostics");diagnostic.addView(probe);root.addView(diagnostic);
+        probe.setOnClickListener(v->refreshDiagnostics());refreshDiagnostics();
         LinearLayout settings=panel();settings.addView(text("Benchmark settings",20,INK));
         workload=selector("INT64 · 4 integer chains","FP32 · 4 NEON FMA vectors");settings.addView(workload);
         duration=selector("10 seconds","20 seconds","30 seconds");settings.addView(duration);settings.addView(text("5 s idle before each test; one worker per selected CPU. Unplug charger. Keep brightness fixed.",13,MUTED));root.addView(settings);
@@ -100,17 +106,49 @@ public class MainActivity extends Activity {
         start.setOnClickListener(v->launch());stop.setOnClickListener(v->{cancelled=true;requestStop();status.setText("Stopping…");});share.setOnClickListener(v->export());
     }
     Intent state(){return registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));}
+    long property(int key){try{return battery.getLongProperty(key);}catch(Exception e){return Long.MIN_VALUE;}}
+    long sysValue(String path){try{return Long.parseLong(read(path));}catch(Exception e){return Long.MIN_VALUE;}}
+    long current(String source){
+        if(source.equals(SOURCES[0]))return property(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+        if(source.equals(SOURCES[3]))return property(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE);
+        return sysValue(source);
+    }
+    boolean validCurrent(long ua){return ua!=Long.MIN_VALUE&&ua!=Integer.MIN_VALUE&&Math.abs((double)ua)>=1000&&Math.abs((double)ua)<=20000000;}
+    long voltageMv(Intent s){
+        int mv=s==null?0:s.getIntExtra(BatteryManager.EXTRA_VOLTAGE,0);
+        if(mv>=2500&&mv<=10000)return mv;
+        long uv=sysValue("/sys/class/power_supply/battery/voltage_now");
+        if(uv<2500000||uv>10000000)uv=sysValue("/sys/class/power_supply/bms/voltage_now");
+        return uv>=2500000&&uv<=10000000?uv/1000:0;
+    }
+    String raw(long x){return x==Long.MIN_VALUE||x==Integer.MIN_VALUE?"unavailable":Long.toString(x);}
+    void refreshDiagnostics(){
+        Intent s=state();StringBuilder b=new StringBuilder("Voltage: "+voltageMv(s)+" mV");
+        if(s!=null)b.append(" · plugged=").append(s.getIntExtra(BatteryManager.EXTRA_PLUGGED,-1));
+        for(String source:SOURCES)b.append("\n").append(source).append(": ").append(raw(current(source))).append(" µA");
+        b.append("\nCharge counter: ").append(raw(property(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER))).append(" µAh");
+        telemetry.setText(b.toString());
+    }
+    void selectSource() throws InterruptedException {
+        currentSource="";
+        int[] counts=new int[SOURCES.length];
+        for(int i=0;i<5&&!cancelled;i++){
+            for(int j=0;j<SOURCES.length;j++)if(validCurrent(current(SOURCES[j])))counts[j]++;
+            if(i<4)Thread.sleep(250);
+        }
+        for(int j=0;j<SOURCES.length;j++)if(counts[j]>=3){currentSource=SOURCES[j];break;}
+    }
     static class Sample {
         double watts,temp; boolean plugged;
         Sample(double w,double t,boolean p){watts=w;temp=t;plugged=p;}
     }
     Sample sample(){
         Intent s=state();if(s==null)return new Sample(Double.NaN,Double.NaN,false);
-        boolean plugged=s.getIntExtra(BatteryManager.EXTRA_PLUGGED,0)!=0;
-        int ua=battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
-        int mv=s.getIntExtra(BatteryManager.EXTRA_VOLTAGE,0);
+        boolean plugged=s.getIntExtra(BatteryManager.EXTRA_PLUGGED,0)!=0||s.getIntExtra(BatteryManager.EXTRA_STATUS,0)==BatteryManager.BATTERY_STATUS_CHARGING;
+        long ua=currentSource.isEmpty()?Long.MIN_VALUE:current(currentSource);
+        long mv=voltageMv(s);
         int temp=s.getIntExtra(BatteryManager.EXTRA_TEMPERATURE,Integer.MIN_VALUE);
-        double w=!plugged&&ua<0&&ua!=Integer.MIN_VALUE&&mv>0?(-((double)ua))*mv/1e9:Double.NaN;
+        double w=!plugged&&validCurrent(ua)&&mv>0?Math.abs((double)ua)*mv/1e9:Double.NaN;
         return new Sample(w,temp==Integer.MIN_VALUE?Double.NaN:temp/10.0,plugged);
     }
     boolean unsafe(Sample s){return s.plugged||(Double.isFinite(s.temp)&&s.temp>=45)||power.getCurrentThermalStatus()>=PowerManager.THERMAL_STATUS_SEVERE;}
@@ -139,11 +177,14 @@ public class MainActivity extends Activity {
         executor.execute(()->{
             String finalMessage="Finished";
             try {
+                selectSource();
+                String sourceLabel=currentSource.isEmpty()?"No readable current source":currentSource;
+                runOnUiThread(()->{refreshDiagnostics();telemetry.append("\nSelected: "+sourceLabel);});
                 List<Group> plan=groups();if(plan.isEmpty())throw new Exception("CPU affinity unavailable");
                 for(Group group:plan){
                     if(cancelled)break;
                     runOnUiThread(()->status.setText("Idle baseline · "+group.name));
-                    double baseline=idle(5000).mean(5);if(cancelled)break;
+                    Meter idleMeter=idle(5000);double baseline=idleMeter.mean(5);if(cancelled)break;
                     Sample before=sample();if(unsafe(before))throw new Exception("Charging or thermal limit");
                     runOnUiThread(()->status.setText("Computing · "+group.name));
                     FutureTask<long[]> task=new FutureTask<>(()->runNative(group.cpus,ms,mode));
@@ -168,8 +209,8 @@ public class MainActivity extends Activity {
                     JSONObject j=new JSONObject();j.put("group",group.name);j.put("cpus",new JSONArray(group.cpus));j.put("workload",mode==0?"int64":"fp32_neon");
                     j.put("work_units",data[0]);j.put("seconds",sec);j.put("million_units_per_second",rate);
                     put(j,"idle_w",baseline);put(j,"device_w",load);put(j,"delta_w",delta);put(j,"gross_munits_per_j",gross);put(j,"incremental_munits_per_j",net);
-                    put(j,"temp_start_c",before.temp);put(j,"temp_end_c",after.temp);j.put("valid_power_samples",meter.valid);j.put("total_power_samples",meter.total);
-                    runOnUiThread(()->{records.put(j);addResult(group,rate,baseline,load,delta,gross,net,after.temp);});
+                    put(j,"temp_start_c",before.temp);put(j,"temp_end_c",after.temp);j.put("power_source",sourceLabel);j.put("idle_valid_samples",idleMeter.valid);j.put("idle_total_samples",idleMeter.total);j.put("valid_power_samples",meter.valid);j.put("total_power_samples",meter.total);
+                    runOnUiThread(()->{records.put(j);addResult(group,rate,baseline,load,delta,gross,net,after.temp);if(!Double.isFinite(load)||!Double.isFinite(baseline))addError("Power diagnostics",sourceLabel+" · idle "+idleMeter.valid+"/"+idleMeter.total+" · load "+meter.valid+"/"+meter.total+" valid samples");});
                 }
                 if(cancelled)finalMessage="Stopped";
             }catch(Exception e){finalMessage="Stopped: "+e.getMessage();}finally{
@@ -183,7 +224,7 @@ public class MainActivity extends Activity {
         LinearLayout p=panel();p.addView(text(group.name,17,INK));p.addView(text(fmt(net)+" Munit/J · incremental",26,ACCENT));
         p.addView(text("Throughput: "+fmt(rate)+" Munit/s\nPer core: "+fmt(rate/group.cpus.length)+" Munit/s\nDevice: "+fmt(load)+" W · Idle: "+fmt(idle)+" W\nIncrement: "+fmt(delta)+" W\nDevice efficiency: "+fmt(gross)+" Munit/J\nBattery: "+fmt(temp)+" °C",14,MUTED));results.addView(p);
     }
-    void export(){try{JSONObject j=new JSONObject();j.put("version","0.1.0");j.put("device",Build.MODEL);j.put("soc",Build.VERSION.SDK_INT>=31?Build.SOC_MODEL:Build.HARDWARE);j.put("power_source","BatteryManager, estimated incremental device power, not CPU rail");j.put("results",records);Intent i=new Intent(Intent.ACTION_SEND);i.setType("text/plain");i.putExtra(Intent.EXTRA_TEXT,j.toString(2));startActivity(Intent.createChooser(i,"Export benchmark"));}catch(Exception e){status.setText(e.toString());}}
+    void export(){try{JSONObject j=new JSONObject();j.put("version","0.1.1");j.put("device",Build.MODEL);j.put("soc",Build.VERSION.SDK_INT>=31?Build.SOC_MODEL:Build.HARDWARE);j.put("power_source","Battery gauge current magnitude while unplugged; see per-run source; not CPU rail");j.put("results",records);Intent i=new Intent(Intent.ACTION_SEND);i.setType("text/plain");i.putExtra(Intent.EXTRA_TEXT,j.toString(2));startActivity(Intent.createChooser(i,"Export benchmark"));}catch(Exception e){status.setText(e.toString());}}
     @Override protected void onStop(){super.onStop();if(running){cancelled=true;requestStop();}}
     @Override protected void onDestroy(){cancelled=true;requestStop();executor.shutdown();super.onDestroy();}
 }
