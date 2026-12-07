@@ -13,6 +13,7 @@
 #include <random>
 #include <numeric>
 #include <cmath>
+#include <time.h>
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
 using Clock = std::chrono::steady_clock;
@@ -22,6 +23,13 @@ static std::mutex run_mutex;
 struct alignas(64) Counter { std::atomic<uint64_t> value{0}; };
 static Counter live[CPU_SETSIZE];
 std::atomic<uint64_t> gpu_progress{0};
+static std::atomic<int64_t> measure_start{0},measure_end{0};
+static int64_t bootNanos(){timespec t{};clock_gettime(CLOCK_BOOTTIME,&t);return int64_t(t.tv_sec)*1000000000+t.tv_nsec;}
+void markStart(){measure_start.store(bootNanos(),std::memory_order_release);}
+void markEnd(){measure_end.store(bootNanos(),std::memory_order_release);}
+extern "C" JNIEXPORT jlong JNICALL Java_com_devine_clusterbench_MainActivity_measureStart(JNIEnv*,jclass){return measure_start.load(std::memory_order_acquire);}
+extern "C" JNIEXPORT jlong JNICALL Java_com_devine_clusterbench_MainActivity_measureEnd(JNIEnv*,jclass){return measure_end.load(std::memory_order_acquire);}
+extern "C" JNIEXPORT void JNICALL Java_com_devine_clusterbench_MainActivity_clearTiming(JNIEnv*,jclass){measure_start.store(0);measure_end.store(0);gpu_progress.store(0);}
 bool benchStopped(){return stop_requested.load(std::memory_order_relaxed);}
 extern "C" JNIEXPORT jlong JNICALL Java_com_devine_clusterbench_MainActivity_gpuProgress(JNIEnv*,jclass){return gpu_progress.load(std::memory_order_relaxed);}
 extern "C" JNIEXPORT jboolean JNICALL Java_com_devine_clusterbench_MainActivity_dotSupported(JNIEnv*,jclass){return (getauxval(AT_HWCAP)&HWCAP_ASIMDDP)!=0;}
@@ -171,10 +179,10 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
         }
         {std::unique_lock<std::mutex> lock(gate);
          cv.wait(lock,[&]{return ready==static_cast<int>(threads.size());});
-         start=Clock::now(); deadline=start+std::chrono::milliseconds(ms);go=true;}
+         start=Clock::now();markStart(); deadline=start+std::chrono::milliseconds(ms);go=true;}
         cv.notify_all();
         for(auto& t:threads)t.join();
-        out[1]=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+        markEnd();out[1]=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
         for(auto c:counts)out[0]+=static_cast<jlong>(c);
         out[2]=errors.load(); out[3]=stop_requested.load()?1:0;
     }

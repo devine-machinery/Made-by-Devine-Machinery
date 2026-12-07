@@ -11,6 +11,8 @@
 #include <algorithm>
 extern std::atomic<uint64_t> gpu_progress;
 extern bool benchStopped();
+extern void markStart();
+extern void markEnd();
 using Clock=std::chrono::steady_clock;
 static void check(VkResult r){if(r!=VK_SUCCESS)throw std::runtime_error("Vulkan "+std::to_string(r));}
 struct Buffer {VkBuffer handle=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;VkDeviceAddress addr=0;};
@@ -163,9 +165,9 @@ extern "C" JNIEXPORT jlongArray JNICALL Java_com_devine_clusterbench_MainActivit
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};mb.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;mb.dstAccessMask=VK_ACCESS_HOST_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
             vkCmdPipelineBarrier(c.cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&mb,0,nullptr,0,nullptr);c.submit();++frame;
         };
-        if(!benchStopped()){dispatch();auto start=Clock::now(),end=start+std::chrono::milliseconds(ms);uint64_t total=0;
+        if(!benchStopped()){dispatch();auto start=Clock::now(),end=start+std::chrono::milliseconds(ms);markStart();uint64_t total=0;
             while(!benchStopped()&&Clock::now()<end){dispatch();total+=paths;gpu_progress.store(total);}
-            out[0]=total;out[1]=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+            markEnd();out[0]=total;out[1]=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
         }
         out[3]=benchStopped()?1:0;
     }catch(...){out[2]=12;}

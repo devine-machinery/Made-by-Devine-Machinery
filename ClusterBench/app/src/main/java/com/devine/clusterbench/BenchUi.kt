@@ -131,7 +131,7 @@ private fun efficiencyUnit(mode:Int)=unit(mode).replace("/s","/J")
             }
             if(tab==3) {
                 item { Panel { Heading("Saved sessions");TextButton(text="Import JSON",enabled=!busy,onClick={a.chooseImport()},modifier=Modifier.fillMaxWidth());if(history.isEmpty())Line("No saved sessions") } }
-                items(history){ h -> Panel { Heading(h.optString("device")+" · "+h.optString("version"));Line(java.text.DateFormat.getDateTimeInstance().format(java.util.Date(h.optLong("timestamp"))));Line("${h.optJSONArray("results")?.length()?:0} results · "+h.optString("status"));TextButton(text="Open results",onClick={past=h;tab=2},modifier=Modifier.fillMaxWidth());TextButton(text="Export session",onClick={a.shareSession(h)},modifier=Modifier.fillMaxWidth()) } }
+                items(history){ h -> Panel { Heading(h.optString("device")+" · "+h.optString("version"));Line((if(h.optString("timestamp_kind")=="imported_at")"Imported: " else "")+java.text.DateFormat.getDateTimeInstance().format(java.util.Date(h.optLong("timestamp"))));Line("${h.optJSONArray("results")?.length()?:0} results · "+h.optString("status"));TextButton(text="Open results",onClick={past=h;tab=2},modifier=Modifier.fillMaxWidth());TextButton(text="Export session",onClick={a.shareSession(h)},modifier=Modifier.fillMaxWidth()) } }
             }
             if(tab==2) {
                 val displayed=if(past==null)results else (past?.optJSONArray("results")?.let{arr->(0 until arr.length()).mapNotNull{arr.optJSONObject(it)}}?:emptyList())
@@ -147,7 +147,7 @@ private fun efficiencyUnit(mode:Int)=unit(mode).replace("/s","/J")
                         Line("Range: "+fmt(r.num("rate_min"))+" – "+fmt(r.num("rate_max")))
                         Line("Device: "+fmt(r.num("device_w"))+" W · Idle: "+fmt(r.num("idle_w"))+" W")
                         Line("Increment: "+fmt(r.num("delta_w"))+" W · Gross: "+fmt(r.num("gross_eff"))+" "+efficiencyUnit(m))
-                        Line("Frequency: "+fmt(r.num("mhz"))+" MHz · Valid efficiency: "+r.optInt("valid_eff_repeats")+"/3")
+                        Line("Frequency: "+fmt(r.num("mhz"))+" MHz · Valid efficiency: "+r.optInt("valid_eff_repeats")+"/"+r.optInt("repeats",3))
                         Line("Battery: "+fmt(r.num("temp_end"))+" °C")
                         val runs=r.optJSONArray("runs")
                         val points=buildList<JSONObject>{
