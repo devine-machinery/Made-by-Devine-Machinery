@@ -30,6 +30,7 @@ public class MainActivity extends androidx.activity.ComponentActivity {
     static native long[] rayRun(int ms,byte[] shader);
     static native String affinityDetails();
     static native boolean halfSupported();
+    static native long workerCpuTime();
     static native long[] computeRun(int ms,byte[] shader);
     static boolean gpuMode(int m){return m==12||m==17;}
     volatile String updateStatus="Проверка обновлений";
@@ -41,8 +42,30 @@ public class MainActivity extends androidx.activity.ComponentActivity {
     java.util.concurrent.ScheduledFuture<?> telemetryJob;
     volatile Meter suiteMeter;
     volatile double baselineSpread=Double.NaN;
-    void checkUpdates(){if(running)return;updateStatus="Проверяем GitHub…";network.execute(()->{try{JSONObject release=Updates.latest();updateUrl=release.optString("url");updateStatus=release.optString("message");}catch(Exception e){updateStatus="GitHub: "+e.getMessage();}});}
-    void downloadUpdate(){if(!running&&!updateUrl.isEmpty())openWeb(updateUrl);}
+    void checkUpdates(){if(running||updateDownloading)return;updateStatus="Проверяем GitHub…";network.execute(()->{try{JSONObject release=Updates.latest(getPackageManager().getPackageInfo(getPackageName(),0).versionName);updateUrl=release.optString("url");updateStatus=release.optString("message");}catch(Exception e){updateStatus="GitHub: "+e.getMessage();}});}
+    volatile boolean updateDownloading=false;
+    void downloadUpdate(){
+        if(running||updateDownloading||updateUrl.isEmpty())return;
+        updateDownloading=true;String url=updateUrl;updateStatus="Downloading signed APK…";
+        network.execute(()->{
+            try{
+                File apk=Updates.download(this,url);
+                updateStatus="Verified APK · confirm installation";
+                runOnUiThread(()->{
+                    try{
+                        if(Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){
+                            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,android.net.Uri.parse("package:"+getPackageName())));
+                            updateStatus="Allow install from this source, then tap Download APK again";return;
+                        }
+                        android.net.Uri uri=androidx.core.content.FileProvider.getUriForFile(this,getPackageName()+".updates",apk);
+                        Intent i=new Intent(Intent.ACTION_VIEW).setDataAndType(uri,"application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(i);
+                    }catch(Exception e){updateStatus="Installer: "+e.getMessage();}
+                });
+            }catch(Exception e){updateStatus="Update: "+e.getMessage();}
+            finally{updateDownloading=false;}
+        });
+    }
     String firmware(){String inc=Build.VERSION.INCREMENTAL;return Build.MANUFACTURER+" "+inc+" / Android "+Build.VERSION.RELEASE;}
 
     volatile String protocol="suite-v2", sessionId="";
@@ -301,7 +324,7 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         j.put("seconds",sec);j.put("workload",MODES[mode]);if(mode==10)j.put("int8_backend",dotSupported()?"ARM SDOT":"portable");if(mode>=6&&mode<=9)put(j,"latency_ns",data[1]/(double)data[0]);j.put("units",data[0]);j.put("power_source",currentSource);j.put("baseline_stable",base.stable);
         put(j,"rate",rate);put(j,"idle_w",base.watts);put(j,"device_w",load);put(j,"delta_w",delta);
         put(j,"gross_eff",load>0?rate/load:Double.NaN);put(j,"eff",base.stable&&delta>0.15?rate/delta:Double.NaN);
-        put(j,"baseline_spread_w",baselineSpread);put(j,"energy_wh",Double.isFinite(load)?load*sec/3600:Double.NaN);put(j,"power_sample_spread_w",meter.spread());put(j,"mhz",median(freqs));put(j,"temp_start",before.temp);put(j,"temp_end",after.temp);
+        put(j,"cpu_occupancy_pct",!gpuMode(mode)&&g.cpus.length>0?workerCpuTime()/(data[1]*(double)g.cpus.length)*100:Double.NaN);put(j,"baseline_spread_w",baselineSpread);put(j,"energy_wh",Double.isFinite(load)?load*sec/3600:Double.NaN);put(j,"power_sample_spread_w",meter.spread());put(j,"mhz",median(freqs));put(j,"temp_start",before.temp);put(j,"temp_end",after.temp);
         j.put("valid_samples",meter.valid);j.put("total_samples",meter.total);j.put("trace",trace);
         fraction=1;log("Complete · "+g.name+" · "+fmt(rate)+" M units/s");return j;
     }
@@ -310,7 +333,7 @@ public class MainActivity extends androidx.activity.ComponentActivity {
     }
     JSONObject summarize(Group g,int mode,List<JSONObject> runs)throws JSONException{
         JSONObject j=new JSONObject();j.put("group",g.name);j.put("cpus",new JSONArray(g.cpus));j.put("mode",mode);j.put("repeats",runs.size());
-        for(String key:new String[]{"rate","idle_w","device_w","delta_w","gross_eff","eff","mhz","temp_end","latency_ns","energy_wh","baseline_spread_w","power_sample_spread_w"}){
+        for(String key:new String[]{"rate","idle_w","device_w","delta_w","gross_eff","eff","mhz","temp_end","latency_ns","energy_wh","baseline_spread_w","power_sample_spread_w","cpu_occupancy_pct"}){
             List<Double> a=collect(runs,key);put(j,key,!a.isEmpty()?median(a):Double.NaN);
         }
         List<Double> rates=collect(runs,"rate"),effs=collect(runs,"eff");
@@ -331,7 +354,7 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         return best;
     }
     void launchSuite(){
-        if(running)return;running=true;cancelled=false;resetStop();protocol="suite-v2";sessionId=UUID.randomUUID().toString();
+        if(running||updateDownloading)return;running=true;cancelled=false;resetStop();protocol="suite-v2";sessionId=UUID.randomUUID().toString();
         summaries.clear();liveTrace.clear();logs.clear();completed=planned=failed=skipped=0;fraction=0;suiteWh=suiteWatts=suiteIntegratedWh=Double.NaN;energyMethod="unavailable";thermalTrace.clear();currentReport=null;
         executor.execute(()->{
             String finalMessage="Finished";long charge0=Long.MIN_VALUE,energy0=Long.MIN_VALUE,mv0=0;long t0=0;

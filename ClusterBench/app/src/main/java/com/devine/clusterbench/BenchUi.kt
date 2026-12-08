@@ -7,6 +7,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.animation.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -63,6 +65,7 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
     val policies=remember(a){a.groups().filter{it.name!="All allowed CPUs"}}
     var update by remember { mutableStateOf(a.updateStatus) }
     var updateLink by remember { mutableStateOf(a.updateUrl) }
+    var downloading by remember { mutableStateOf(a.updateDownloading) }
     var tab by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(a.running) }
     var phase by remember { mutableStateOf(a.phase) }
@@ -88,7 +91,7 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
     LaunchedEffect(a) {
         while(true){
             val wasBusy=busy
-            update=a.updateStatus;updateLink=a.updateUrl;busy=a.running;phase=a.phase;rt=a.rtStatus;report=a.currentReport;history=a.history.toList()
+            update=a.updateStatus;updateLink=a.updateUrl;downloading=a.updateDownloading;busy=a.running;phase=a.phase;rt=a.rtStatus;report=a.currentReport;history=a.history.toList()
             rank=a.ranking.toList();rankStatus=a.rankingStatus;log=a.logs.toList();trace=a.liveTrace.toList()
             progress=if(a.planned>0)((a.completed+a.fraction)/a.planned).toFloat().coerceIn(0f,1f) else 0f
             if(wasBusy&&!busy&&report!=null){past=null;resultIndex=0;repeatIndex=0;tab=2}
@@ -117,9 +120,9 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
                     Line("Все доступные ядра · смешанный CPU stress · INT4/INT8/FP16/GEMM · память · Vulkan. Около 17–20 минут; лимиты ОС и термозащита сохраняются.")
                     Line("Отключи зарядку, оставь экран включённым и не меняй яркость.")
                     if(busy)Action("Открыть ход теста"){tab=1}
-                    else Action("Запустить полный тест"){past=null;publicationPreview=false;a.launchSuite();busy=true;tab=1}
+                    else Action("Запустить полный тест",!downloading){past=null;publicationPreview=false;a.launchSuite();busy=true;tab=1}
                 } }
-                item { Panel {Heading("Обновления");Line(update);Action("Проверить обновления",!busy){a.checkUpdates()};if(updateLink.isNotEmpty())Action("Скачать APK",!busy){a.downloadUpdate()}} }
+                item { Panel {Heading("Обновления");Line(update);Action("Проверить обновления",!busy&&!downloading){a.checkUpdates()};if(updateLink.isNotEmpty())Action(if(downloading)"Загрузка…" else "Скачать и установить APK",!busy&&!downloading){a.downloadUpdate()}} }
                 if(report!=null)item { Panel {Heading("Последний результат");Text(fmt(report!!.num("score"),0),fontSize=38.sp);Line(report!!.optString("status"));Action("Открыть отчёт"){past=null;tab=2}} }
             }
             if(screen==1){
@@ -163,7 +166,7 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
                         Heading("Расшифровка")
                         ReportSummary(shown,data)
                     } }
-                    item { Panel {Heading("Температура за сессию");Plot(points(shown,"thermal_trace"),"t","temp",false);Line("Батарея °C, не CPU");Heading("Энергия");Line("Источник: "+shown.optString("energy_method"));Line("Интеграл: "+fmt(shown.num("integrated_wh"),3)+" Wh; расхождение: "+fmt(shown.num("energy_disagreement_pct"))+"% (не доверительный интервал)") } }
+                    item { Panel {Heading("Температура за сессию");Plot(points(shown,"thermal_trace"),"t","temp",false);Line("Батарея °C, не CPU");Heading("Энергия");Plot(points(shown,"thermal_trace"),"t","watts",false);Line("Источник: "+shown.optString("energy_method"));Line("Интеграл: "+fmt(shown.num("integrated_wh"),3)+" Wh; расхождение: "+fmt(shown.num("energy_disagreement_pct"))+"% (не доверительный интервал)") } }
                     if(data.isNotEmpty())item { Panel {
                         Heading("Детальные замеры")
                         Drop("Тест",data.map{name(it)+" · "+it.optString("group")},resultIndex){resultIndex=it;repeatIndex=0}
@@ -171,7 +174,7 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
                         val m=r.optInt("mode",-1)
                         Text(if(m in 6..9)fmt(r.num("latency_ns"))+" ns" else fmt(r.num("rate"))+" "+unit(m),fontSize=27.sp)
                         Line("Повторы: "+r.optInt("repeats")+" · диапазон: "+fmt(r.num("rate_min"))+"–"+fmt(r.num("rate_max"))+" "+unit(m))
-                        Line("Частота: "+fmt(r.num("mhz"))+" MHz · батарея: "+fmt(r.num("temp_end"))+" °C")
+                        Line("Частота: "+fmt(r.num("mhz"))+" MHz · батарея: "+fmt(r.num("temp_end"))+" °C");Line("Занятость CPU: "+fmt(r.num("cpu_occupancy_pct"))+"% · энергия: "+fmt(r.num("energy_wh"),4)+" Wh");Line("Размах фоновой мощности: "+fmt(r.num("baseline_spread_w"))+" W; размах мощности в тесте: "+fmt(r.num("power_sample_spread_w"))+" W")
                         Line("Устройство: "+fmt(r.num("device_w"))+" W · прирост: "+fmt(r.num("delta_w"))+" W")
                         Line("Доп. эффективность: "+fmt(r.num("eff"))+" "+effUnit(m))
                         val runs=points(r,"runs")
@@ -194,7 +197,7 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
                         Drop("Выбрать сессию",history.map{sessionLabel(it)},histIndex){histIndex=it}
                         val h=history[histIndex.coerceIn(0,history.lastIndex)]
                         Line(h.optString("device")+" · "+h.optString("version")+" · "+h.optString("status"))
-                        if(report!=null&&h!==report){Heading("Silicon Lab");Line("Прошивка: "+h.optString("firmware","Неизвестна"));if(h.optString("protocol")==report!!.optString("protocol")&&h.optString("version")==report!!.optString("version")&&h.num("score")>0)Line("Баллы текущего / архивного: "+fmt(report!!.num("score")/h.num("score")*100)+"%");else Line("Разные протоколы: баллы не сравниваются.")}
+                        if(report!=null&&h!==report){Heading("Silicon Lab");Line("Прошивка: "+h.optString("firmware","Неизвестна"));if(h.optString("protocol")==report!!.optString("protocol")&&h.optString("version")==report!!.optString("version")&&h.num("score")>0){Line("Баллы текущего / архивного: "+fmt(report!!.num("score")/h.num("score")*100)+"%");val old=h.optJSONObject("metrics");val now=report!!.optJSONObject("metrics");for(i in 0..17){val x=old?.optDouble(i.toString(),Double.NaN)?:Double.NaN;val y=now?.optDouble(i.toString(),Double.NaN)?:Double.NaN;if(x>0&&y.isFinite())Line((MainActivity.MODES.getOrNull(i)?:i.toString())+" · "+fmt(if(i in 6..9)x/y*100 else y/x*100)+"%")}}else Line("Разные протоколы: баллы не сравниваются.")}
                         Action("Открыть"){past=h;resultIndex=0;repeatIndex=0;publicationPreview=false;tab=2}
                         Action("Сохранить файл",!busy){a.saveFile(h)}
                     }
@@ -203,7 +206,10 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
             if(screen==4){
                 item { Panel {
                     Heading("Community leaderboard")
-                    Line(rankStatus);Line("Рейтинг: последние до 100 найденных публикаций, лучший результат на аккаунт и модель. Результаты не верифицированы сервером.")
+                    Line(rankStatus)
+                    val latest=report
+                    if(latest!=null&&latest.optString("protocol")=="suite-v2"&&latest.num("score").isFinite()&&rank.isNotEmpty()){val beaten=rank.count{it.num("score")<latest.num("score")};Line("Твой результат выше "+fmt(beaten*100.0/rank.size,1)+"% загруженных записей (не глобальный процентиль).")}
+                    Line("Рейтинг: последние до 100 найденных публикаций, лучший результат на аккаунт и модель. Результаты не верифицированы сервером.")
                     Action("Обновить рейтинг",!busy&&rankStatus!="Loading…"){a.refreshRanking()}
                     Action("Открыть GitHub Issues",!busy){a.openWeb("https://github.com/devine-machinery/Made-by-Devine-Machinery/issues")}
                 } }
@@ -221,7 +227,8 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
 }
 
 @Composable private fun ReportSummary(j:JSONObject,data:List<JSONObject>){
-    val sub=j.optJSONObject("subscores");if(sub!=null){listOf("cpu" to "CPU Score","memory" to "Memory Score","ai" to "AI Score · INT8","gpu" to "GPU Score · Ray Query","efficiency" to "Efficiency · балл/Вт").forEach{(key,label)->Line(label+": "+fmt(sub.num(key),0))}}
+    val sub=j.optJSONObject("subscores");if(sub!=null){listOf("cpu" to "CPU Score","memory" to "Memory Score","ai" to "AI Score · CPU, экспериментальный","gpu" to "GPU Score · экспериментальный","gpu_compute" to "Vulkan Compute","gpu_rt" to "Ray Query","efficiency" to "Efficiency · балл/Вт").forEach{(key,label)->Line(label+": "+fmt(sub.num(key),0))}}
+    if(sub!=null&&sub.has("experimental_reference"))Line("AI/GPU: предварительные эталоны для новых нагрузок; при отсутствии обязательного теста — N/A.")
     val m=j.optJSONObject("metrics")
     if(m!=null){
         val cpu=m.optDouble("0",Double.NaN);val fp=m.optDouble("1",Double.NaN);val q=m.optDouble("10",Double.NaN)
@@ -260,14 +267,17 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
     val minY=if(scatter)xy.minOf{it.second} else minOf(0.0,xy.minOf{it.second})
     val maxY=xy.maxOf{it.second}
     val accent=MiuixTheme.colorScheme.primary
-    Canvas(Modifier.fillMaxWidth().height(132.dp)) {
+    var expanded by remember { mutableStateOf(false) };var picked by remember(points,xKey,yKey){mutableIntStateOf(-1)}
+    Action(if(expanded)"Свернуть график" else "Увеличить график"){expanded=!expanded}
+    Canvas(Modifier.fillMaxWidth().height(if(expanded)360.dp else 132.dp).pointerInput(xy){detectTapGestures{p->val fraction=(p.x/size.width).coerceIn(0f,1f);val target=minX+(maxX-minX)*fraction;picked=xy.indices.minByOrNull{kotlin.math.abs(xy[it].first-target)}?:-1}}) {
         val left=8.dp.toPx();val right=size.width-left;val top=8.dp.toPx();val bottom=size.height-top
         for(i in 0..4){val y=top+(bottom-top)*i/4;drawLine(Color.Gray.copy(alpha=.2f),Offset(left,y),Offset(right,y),1.dp.toPx())}
         val coords=xy.map{(x,y)->Offset(left+((x-minX)/(maxX-minX).coerceAtLeast(.0001)).toFloat()*(right-left),bottom-((y-minY)/(maxY-minY).coerceAtLeast(.0001)).toFloat()*(bottom-top))}
         if(!scatter) coords.zipWithNext().forEach{(p,q)->drawLine(accent,p,q,2.dp.toPx())}
         coords.forEach{drawCircle(accent,if(scatter)3.dp.toPx() else 2.dp.toPx(),it)}
+        if(picked in coords.indices){val p=coords[picked];drawLine(accent.copy(alpha=.6f),Offset(p.x,top),Offset(p.x,bottom));drawCircle(accent,6.dp.toPx(),p)}
     }
-    Line("X "+fmt(minX)+" – "+fmt(maxX)+" · Y "+fmt(minY)+" – "+fmt(maxY))
+    Line((if(xKey=="t")"Время, с" else if(xKey=="mhz")"Частота, MHz" else xKey)+" "+fmt(minX)+" – "+fmt(maxX)+" · "+(if(yKey=="watts")"Вт" else if(yKey=="temp")"°C" else if(yKey=="mhz"||yKey=="f")"MHz" else yKey)+" "+fmt(minY)+" – "+fmt(maxY));if(picked in xy.indices)Line("Выбрано: "+fmt(xy[picked].first)+" · "+fmt(xy[picked].second))
 }
 
 @Composable private fun FrequencyHistogram(p:List<JSONObject>){

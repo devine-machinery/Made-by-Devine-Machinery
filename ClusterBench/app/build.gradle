@@ -19,6 +19,7 @@ android {
         if (System.getenv('CB_KEYSTORE')) {
             release {
                 storeFile file(System.getenv('CB_KEYSTORE'))
+                storeType 'PKCS12'
                 storePassword System.getenv('CB_KEY_PASSWORD')
                 keyAlias 'clusterbench'
                 keyPassword System.getenv('CB_KEY_PASSWORD')

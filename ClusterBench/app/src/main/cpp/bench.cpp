@@ -26,6 +26,9 @@ static std::atomic<uint64_t> sink{0};
 static std::mutex run_mutex;
 struct alignas(64) Counter { std::atomic<uint64_t> value{0}; };
 static Counter live[CPU_SETSIZE];
+static std::atomic<int64_t> workerCpuNanos{0};
+static int64_t threadNanos(){timespec t{};clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);return int64_t(t.tv_sec)*1000000000+t.tv_nsec;}
+extern "C" JNIEXPORT jlong JNICALL Java_com_devine_clusterbench_MainActivity_workerCpuTime(JNIEnv*,jclass){return workerCpuNanos.load();}
 static std::mutex diagnosticMutex;
 static std::string diagnostics;
 static void diag(int cpu,const char* stage,int err){std::lock_guard<std::mutex> l(diagnosticMutex);diagnostics+="CPU "+std::to_string(cpu)+" "+stage+" errno="+std::to_string(err)+"; ";}
@@ -79,7 +82,7 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
     jlong out[4]={0,0,0,0};
     if((mode==15 && !(getauxval(AT_HWCAP)&HWCAP_ASIMDHP)) || n<1 || n>CPU_SETSIZE || ms<1000 || ms>60000 || mode<0 || (mode>16||mode==12)) {out[2]=1;}
     else {
-        for(auto& c:live)c.value.store(0,std::memory_order_relaxed);
+        workerCpuNanos.store(0);for(auto& c:live)c.value.store(0,std::memory_order_relaxed);
         std::vector<jint> cpus(n);
         env->GetIntArrayRegion(mask,0,n,cpus.data());
         std::vector<uint64_t> counts(n,0);
@@ -117,6 +120,7 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                 if(!ok){diag(cpus[i],"setup/affinity validation",0);errors.fetch_add(1);}
                 {std::unique_lock<std::mutex> lock(gate); ++ready; cv.notify_all(); cv.wait(lock,[&]{return go;});}
                 if(errors.load()!=0 || stop_requested.load()) return;
+                const int64_t cpuStart=threadNanos();
                 uint64_t count=0;
                 if(mode==0) {
                     uint64_t a=17+i,b=23+i,c=31+i,d=47+i;
@@ -237,6 +241,7 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                         count+=32768;live[i].value.store(count,std::memory_order_relaxed);
                     }sink.fetch_xor(check);
                 }
+                workerCpuNanos.fetch_add(threadNanos()-cpuStart);
                 if(sched_getcpu()!=cpus[i]){diag(cpus[i],"final CPU differs",0);errors.fetch_add(1);}
                 cpu_set_t finalMask;CPU_ZERO(&finalMask);if(sched_getaffinity(0,sizeof(finalMask),&finalMask)!=0||CPU_COUNT(&finalMask)!=1||!CPU_ISSET(cpus[i],&finalMask)){diag(cpus[i],"final mask changed",0);errors.fetch_add(1);}
                 counts[i]=count;

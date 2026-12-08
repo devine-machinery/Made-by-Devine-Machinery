@@ -43,8 +43,13 @@ final class Score {
     }
     static JSONObject subscores(JSONObject m,JSONObject session)throws JSONException{
         JSONObject j=new JSONObject();MainActivity.put(j,"cpu",section(m,0,1,11));MainActivity.put(j,"memory",section(m,2,3,4,5,6,7,8,9));
-        MainActivity.put(j,"ai",section(m,10)); // INT8 reference only; new kernels reported separately until calibrated.
-        MainActivity.put(j,"gpu",1000*value(m,12)/160.76326985);
+        MainActivity.put(j,"ai_int8",section(m,10));
+        double int4=value(m,14)/40000,fp16=value(m,15)/200000,gemm=value(m,16)/30000;
+        MainActivity.put(j,"ai",1000*Math.pow((value(m,10)/REFERENCE[10])*int4*fp16*gemm,.25));
+        MainActivity.put(j,"gpu_rt",1000*value(m,12)/160.76326985);
+        MainActivity.put(j,"gpu_compute",1000*value(m,17)/100000);
+        MainActivity.put(j,"gpu",1000*Math.sqrt((value(m,12)/160.76326985)*(value(m,17)/100000)));
+        j.put("experimental_reference","INT4 40000 MMAC/s; FP16 200000 MFMA/s; GEMM 30000 MMAC/s; Vulkan 100000 MFLOP/s; provisional, not measured reference");
         double total=score(m),wh=session.optDouble("suite_wh",Double.NaN),elapsed=session.optDouble("elapsed_s",Double.NaN);
         MainActivity.put(j,"efficiency",wh>0&&elapsed>0?total/(wh*3600/elapsed):Double.NaN);return j;
     }
