@@ -13,6 +13,8 @@
 #include <random>
 #include <numeric>
 #include <cmath>
+#include <cerrno>
+#include <string>
 #include <time.h>
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
@@ -22,6 +24,10 @@ static std::atomic<uint64_t> sink{0};
 static std::mutex run_mutex;
 struct alignas(64) Counter { std::atomic<uint64_t> value{0}; };
 static Counter live[CPU_SETSIZE];
+static std::mutex diagnosticMutex;
+static std::string diagnostics;
+static void diag(int cpu,const char* stage,int err){std::lock_guard<std::mutex> l(diagnosticMutex);diagnostics+="CPU "+std::to_string(cpu)+" "+stage+" errno="+std::to_string(err)+"; ";}
+extern "C" JNIEXPORT jstring JNICALL Java_com_devine_clusterbench_MainActivity_affinityDetails(JNIEnv* e,jclass){std::lock_guard<std::mutex> l(diagnosticMutex);return e->NewStringUTF(diagnostics.c_str());}
 std::atomic<uint64_t> gpu_progress{0};
 static std::atomic<int64_t> measure_start{0},measure_end{0};
 static int64_t bootNanos(){timespec t{};clock_gettime(CLOCK_BOOTTIME,&t);return int64_t(t.tv_sec)*1000000000+t.tv_nsec;}
@@ -58,6 +64,7 @@ Java_com_devine_clusterbench_MainActivity_resetStop(JNIEnv*, jclass) {
 extern "C" JNIEXPORT jlongArray JNICALL
 Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray mask,jint ms,jint mode) {
     std::lock_guard<std::mutex> serial(run_mutex);
+    {std::lock_guard<std::mutex> l(diagnosticMutex);diagnostics.clear();}
     const int n=env->GetArrayLength(mask);
     jlong out[4]={0,0,0,0};
     if(n<1 || n>CPU_SETSIZE || ms<1000 || ms>60000 || mode<0 || mode>11) {out[2]=1;}
@@ -77,7 +84,7 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                 bool ok=cpus[i]>=0 && cpus[i]<CPU_SETSIZE;
                 if(ok) {
                     CPU_SET(cpus[i],&one);
-                    ok=sched_setaffinity(0,sizeof(one),&one)==0;
+                    ok=sched_setaffinity(0,sizeof(one),&one)==0;if(!ok)diag(cpus[i],"setaffinity",errno);
                     cpu_set_t actual; CPU_ZERO(&actual);
                     ok=ok && sched_getaffinity(0,sizeof(actual),&actual)==0 &&
                        CPU_COUNT(&actual)==1 && CPU_ISSET(cpus[i],&actual);
@@ -94,7 +101,7 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                 }catch(...){ok=false;}}
                 uint32_t latencyStart=0;
                 if(ok && mode>=6 && mode<=9){const volatile uint32_t* links=chain.data();for(size_t x=0;x<chain.size()/16;x++)latencyStart=links[latencyStart];}
-                if(!ok) errors.fetch_add(1);
+                if(!ok){diag(cpus[i],"setup/affinity validation",0);errors.fetch_add(1);}
                 {std::unique_lock<std::mutex> lock(gate); ++ready; cv.notify_all(); cv.wait(lock,[&]{return go;});}
                 if(errors.load()!=0 || stop_requested.load()) return;
                 uint64_t count=0;
@@ -173,7 +180,8 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                         count+=1024;live[i].value.store(count,std::memory_order_relaxed);
                     }uint64_t bits;std::memcpy(&bits,&total,sizeof(bits));sink.fetch_xor(bits,std::memory_order_relaxed);
                 }
-                if(sched_getcpu()!=cpus[i]) errors.fetch_add(1);
+                if(sched_getcpu()!=cpus[i]){diag(cpus[i],"final CPU differs",0);errors.fetch_add(1);}
+                cpu_set_t finalMask;CPU_ZERO(&finalMask);if(sched_getaffinity(0,sizeof(finalMask),&finalMask)!=0||CPU_COUNT(&finalMask)!=1||!CPU_ISSET(cpus[i],&finalMask)){diag(cpus[i],"final mask changed",0);errors.fetch_add(1);}
                 counts[i]=count;
             }); } catch(...) {errors.fetch_add(1); break;}
         }
