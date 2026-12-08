@@ -4,6 +4,9 @@ import android.os.Build
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Canvas
+import androidx.compose.animation.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -36,7 +39,7 @@ object BenchUi {
 }
 private fun JSONObject.num(key:String)=optDouble(key,Double.NaN)
 private fun fmt(n:Double, digits:Int=2)=if(n.isFinite()) String.format(Locale.US,"%.${digits}f",n) else "N/A"
-private fun unit(m:Int)=when(m){in 2..5->"MB/s";in 6..9->"Mloads/s";10->"MMAC/s";11->"Msamples/s";12->"Mpaths/s";else->"Munit/s"}
+private fun unit(m:Int)=when(m){in 2..5->"MB/s";in 6..9->"Mloads/s";10->"MMAC/s";11->"Msamples/s";12->"Mpaths/s";14,16->"MMAC/s";15->"MFMA/s";17->"MFLOP/s";else->"Munit/s"}
 private fun effUnit(m:Int)=unit(m).replace("/s","/J")
 private fun rows(j:JSONObject?):List<JSONObject> {val a=j?.optJSONArray("results")?:return emptyList();return (0 until a.length()).mapNotNull{a.optJSONObject(it)}}
 private fun points(j:JSONObject?,key:String):List<JSONObject>{val a=j?.optJSONArray(key)?:return emptyList();return (0 until a.length()).mapNotNull{a.optJSONObject(it)}}
@@ -58,6 +61,8 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
 @Composable private fun Screen(a:MainActivity) {
     val topology=remember(a){a.groups().joinToString("\n"){it.name+" · "+it.cpus.joinToString(", ")}}
     val policies=remember(a){a.groups().filter{it.name!="All allowed CPUs"}}
+    var update by remember { mutableStateOf(a.updateStatus) }
+    var updateLink by remember { mutableStateOf(a.updateUrl) }
     var tab by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(a.running) }
     var phase by remember { mutableStateOf(a.phase) }
@@ -83,22 +88,20 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
     LaunchedEffect(a) {
         while(true){
             val wasBusy=busy
-            busy=a.running;phase=a.phase;rt=a.rtStatus;report=a.currentReport;history=a.history.toList()
+            update=a.updateStatus;updateLink=a.updateUrl;busy=a.running;phase=a.phase;rt=a.rtStatus;report=a.currentReport;history=a.history.toList()
             rank=a.ranking.toList();rankStatus=a.rankingStatus;log=a.logs.toList();trace=a.liveTrace.toList()
             progress=if(a.planned>0)((a.completed+a.fraction)/a.planned).toFloat().coerceIn(0f,1f) else 0f
             if(wasBusy&&!busy&&report!=null){past=null;resultIndex=0;repeatIndex=0;tab=2}
             delay(1000)
         }
     }
-    Scaffold(topBar={SmallTopAppBar(title="ClusterBench · "+titles[tab])},bottomBar={
-        FloatingNavigationBar {
-            titles.forEachIndexed { index,title ->
-                FloatingNavigationBarItem(selected=tab==index,onClick={tab=index;if(index==2){past=null;resultIndex=0;publicationPreview=false}},icon=ImageVector.vectorResource(icons[index]),label=title)
-            }
-        }
-    }) { padding ->
-        LazyColumn(modifier=Modifier.fillMaxSize().padding(padding),contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-            if(tab==0){
+    Box(Modifier.fillMaxSize()){
+        Scaffold(topBar={SmallTopAppBar(title="ClusterBench · "+titles[tab])}) { padding ->
+            AnimatedContent(targetState=tab,transitionSpec={
+                (fadeIn()+slideInHorizontally{it/12}) togetherWith (fadeOut()+slideOutHorizontally{-it/12})
+            },label="screen",modifier=Modifier.fillMaxSize().padding(top=padding.calculateTopPadding()).clipToBounds()){ screen ->
+            LazyColumn(modifier=Modifier.fillMaxSize(),contentPadding=PaddingValues(start=16.dp,end=16.dp,top=16.dp,bottom=116.dp+padding.calculateBottomPadding()),verticalArrangement=Arrangement.spacedBy(12.dp)){
+            if(screen==0){
                 item { Panel {
                     Text("DEVINE / PERFORMANCE LAB",fontSize=12.sp)
                     Text(Build.MODEL,fontSize=30.sp)
@@ -109,16 +112,17 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
                 } }
                 item { Panel {
                     Heading("Комплексный тест")
-                    Text("≈ 10 минут",fontSize=28.sp)
+                    Text("Max Performance",fontSize=28.sp)
                     Line("INT64 · FP32 · INT8 · атомная физика")
-                    Line("4 теста пропускной способности · 4 задержки памяти · отдельные CPU-кластеры · Vulkan при поддержке.")
+                    Line("Все доступные ядра · смешанный CPU stress · INT4/INT8/FP16/GEMM · память · Vulkan. Около 17–20 минут; лимиты ОС и термозащита сохраняются.")
                     Line("Отключи зарядку, оставь экран включённым и не меняй яркость.")
                     if(busy)Action("Открыть ход теста"){tab=1}
                     else Action("Запустить полный тест"){past=null;publicationPreview=false;a.launchSuite();busy=true;tab=1}
                 } }
+                item { Panel {Heading("Обновления");Line(update);Action("Проверить обновления",!busy){a.checkUpdates()};if(updateLink.isNotEmpty())Action("Скачать APK",!busy){a.downloadUpdate()}} }
                 if(report!=null)item { Panel {Heading("Последний результат");Text(fmt(report!!.num("score"),0),fontSize=38.sp);Line(report!!.optString("status"));Action("Открыть отчёт"){past=null;tab=2}} }
             }
-            if(tab==1){
+            if(screen==1){
                 item { Panel {
                     Heading(phase)
                     val accent=MiuixTheme.colorScheme.primary
@@ -138,7 +142,7 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
                 } }
                 item { Panel {Heading("Live log");Line(log.lastOrNull()?:"Нет записей");Action(if(logOpen)"Свернуть журнал" else "Развернуть журнал"){logOpen=!logOpen};if(logOpen)log.takeLast(30).forEach{Line(it)} } }
             }
-            if(tab==2){
+            if(screen==2){
                 val shown=past?:report
                 val data=rows(shown)
                 if(shown==null)item{Panel{Heading("Нет результатов");Line("Сначала выполни комплексный тест.")}}
@@ -153,12 +157,13 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
                         Action("Сохранить JSON-файл",!busy){a.saveFile(shown)}
                         val canPublish=remember(shown){runCatching{Score.publicPayload(shown)!=null}.getOrDefault(false)}
                         if(canPublish&&!busy)Action("Опубликовать результат"){publicationPreview=!publicationPreview}
-                        if(publicationPreview&&canPublish){Line("Публично: модель, SoC, 12 метрик, балл и опциональный GPU. Без логов, серийного номера и отпечатка прошивки. GitHub покажет черновик Issue; отправку подтверждаешь сам.");Action("Открыть черновик GitHub"){a.publish(shown)}}
+                        if(publicationPreview&&canPublish){Line("Публично: модель, SoC, версия прошивки и Android, метрики, балл и опциональный GPU. Без логов, серийного номера и полного отпечатка прошивки. GitHub покажет черновик Issue; отправку подтверждаешь сам.");Action("Открыть черновик GitHub"){a.publish(shown)}}
                     } }
                     item { Panel {
                         Heading("Расшифровка")
                         ReportSummary(shown,data)
                     } }
+                    item { Panel {Heading("Температура за сессию");Plot(points(shown,"thermal_trace"),"t","temp",false);Line("Батарея °C, не CPU");Heading("Энергия");Line("Источник: "+shown.optString("energy_method"));Line("Интеграл: "+fmt(shown.num("integrated_wh"),3)+" Wh; расхождение: "+fmt(shown.num("energy_disagreement_pct"))+"% (не доверительный интервал)") } }
                     if(data.isNotEmpty())item { Panel {
                         Heading("Детальные замеры")
                         Drop("Тест",data.map{name(it)+" · "+it.optString("group")},resultIndex){resultIndex=it;repeatIndex=0}
@@ -175,11 +180,12 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
                             Drop("График",listOf("Производительность","Мощность","Частота","DVFS"),detailGraph){detailGraph=it}
                             val p=points(runs[repeatIndex.coerceIn(0,runs.lastIndex)],"trace")
                             when(detailGraph){0->Plot(p,"t","rate",false);1->Plot(p,"t","watts",false);2->Plot(p,"t","mhz",false);else->Plot(p,"mhz","efficiency",true)}
+                            Heading("DVFS · доля наблюдений");FrequencyHistogram(p)
                         }
                     } }
                 }
             }
-            if(tab==3){
+            if(screen==3){
                 item { Panel {
                     Heading("История")
                     Line("${history.size} сохранённых сессий")
@@ -188,25 +194,34 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
                         Drop("Выбрать сессию",history.map{sessionLabel(it)},histIndex){histIndex=it}
                         val h=history[histIndex.coerceIn(0,history.lastIndex)]
                         Line(h.optString("device")+" · "+h.optString("version")+" · "+h.optString("status"))
+                        if(report!=null&&h!==report){Heading("Silicon Lab");Line("Прошивка: "+h.optString("firmware","Неизвестна"));if(h.optString("protocol")==report!!.optString("protocol")&&h.optString("version")==report!!.optString("version")&&h.num("score")>0)Line("Баллы текущего / архивного: "+fmt(report!!.num("score")/h.num("score")*100)+"%");else Line("Разные протоколы: баллы не сравниваются.")}
                         Action("Открыть"){past=h;resultIndex=0;repeatIndex=0;publicationPreview=false;tab=2}
                         Action("Сохранить файл",!busy){a.saveFile(h)}
                     }
                 } }
             }
-            if(tab==4){
+            if(screen==4){
                 item { Panel {
                     Heading("Community leaderboard")
                     Line(rankStatus);Line("Рейтинг: последние до 100 найденных публикаций, лучший результат на аккаунт и модель. Результаты не верифицированы сервером.")
                     Action("Обновить рейтинг",!busy&&rankStatus!="Loading…"){a.refreshRanking()}
                     Action("Открыть GitHub Issues",!busy){a.openWeb("https://github.com/devine-machinery/Made-by-Devine-Machinery/issues")}
                 } }
-                items(rank){r->Panel{Heading("#${rank.indexOf(r)+1} · "+r.optString("soc"));Text(fmt(r.num("score"),0),fontSize=30.sp);Line(r.optString("device")+" · @"+r.optString("author"));Action("Публикация",!busy){a.openWeb(r.optString("url"))}}}
+                items(rank){r->Panel{Heading("#${rank.indexOf(r)+1} · "+r.optString("soc"));Text(fmt(r.num("score"),0),fontSize=30.sp);Line(r.optString("device")+" · @"+r.optString("author"));Line(r.optString("firmware"));Action("Публикация",!busy){a.openWeb(r.optString("url"))}}}
+            }
+        }
+        }
+        }
+        Box(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(horizontal=12.dp,vertical=8.dp)){
+            FloatingNavigationBar {
+                titles.forEachIndexed { index,title -> FloatingNavigationBarItem(selected=tab==index,onClick={tab=index;if(index==2){past=null;resultIndex=0;publicationPreview=false}},icon=ImageVector.vectorResource(icons[index]),label=title) }
             }
         }
     }
 }
 
 @Composable private fun ReportSummary(j:JSONObject,data:List<JSONObject>){
+    val sub=j.optJSONObject("subscores");if(sub!=null){listOf("cpu" to "CPU Score","memory" to "Memory Score","ai" to "AI Score · INT8","gpu" to "GPU Score · Ray Query","efficiency" to "Efficiency · балл/Вт").forEach{(key,label)->Line(label+": "+fmt(sub.num(key),0))}}
     val m=j.optJSONObject("metrics")
     if(m!=null){
         val cpu=m.optDouble("0",Double.NaN);val fp=m.optDouble("1",Double.NaN);val q=m.optDouble("10",Double.NaN)
@@ -214,7 +229,8 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
         Line("Память: 32 KiB "+fmt(m.optDouble("2",Double.NaN))+" MB/s; 32 MiB "+fmt(m.optDouble("5",Double.NaN))+" MB/s. Это размеры рабочих массивов, а не гарантированные уровни кэша.")
         Line("Задержка: "+fmt(m.optDouble("6",Double.NaN))+" ns на 32 KiB → "+fmt(m.optDouble("9",Double.NaN))+" ns на 32 MiB. Меньше — лучше.")
         Line("Атомная физика: "+fmt(m.optDouble("11",Double.NaN))+" Msamples/s · численное интегрирование орбитали 1s.")
-        Line("GPU ray query: "+fmt(m.optDouble("12",Double.NaN))+" Mpaths/s · отдельный необязательный результат.")
+        Line("GPU ray query: "+fmt(m.optDouble("12",Double.NaN))+" Mpaths/s; compute: "+fmt(m.optDouble("17",Double.NaN)/1000)+" GFLOPS.")
+        Line("Mixed CPU: "+fmt(m.optDouble("13",Double.NaN))+" Munit/s; INT4 packed: "+fmt(m.optDouble("14",Double.NaN)/1000)+" GMAC/s; FP16: "+fmt(m.optDouble("15",Double.NaN)/1000)+" GFMA/s; GEMM: "+fmt(m.optDouble("16",Double.NaN)/1000)+" GMAC/s.")
     }
     val intRows=data.filter{it.optInt("mode",-1)==0&&it.num("rate").isFinite()}
     val all=intRows.find{it.optString("group")=="All allowed CPUs"}
@@ -234,7 +250,7 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
     Line("Энергия всей сессии: "+fmt(j.num("suite_wh"),3)+" Wh; средняя мощность: "+fmt(j.num("suite_w"))+" W. Включает ожидание и работу экрана.")
     val valid=data.count{it.num("eff").isFinite()}
     Line("Дополнительная энергоэффективность доступна для "+valid+"/"+data.size+" групп тестов. При усреднённом токе или нестабильном фоне не оценивается.")
-    Line("Cluster Score — геометрическое среднее 12 нормализованных метрик × 1000. GPU и батарейные измерения не входят в балл. Эталонные числа условные, не результаты конкретного смартфона.")
+    Line("Cluster Score — геометрическое среднее 12 нормализованных метрик × 1000. GPU и батарейные измерения не входят в балл. Suite v2: эталон — первый профиль Xiaomi 15 из Suite v1; новые тесты пока не включены в общий балл.")
     Line("Для вывода о превосходстве над другим SoC сравнивай один и тот же протокол и версию.")
 }
 @Composable private fun Plot(points:List<JSONObject>,xKey:String,yKey:String,scatter:Boolean) {
@@ -252,4 +268,11 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
         coords.forEach{drawCircle(accent,if(scatter)3.dp.toPx() else 2.dp.toPx(),it)}
     }
     Line("X "+fmt(minX)+" – "+fmt(maxX)+" · Y "+fmt(minY)+" – "+fmt(maxY))
+}
+
+@Composable private fun FrequencyHistogram(p:List<JSONObject>){
+    val groups=sortedMapOf<String,MutableList<Long>>()
+    for(point in p){val a=point.optJSONArray("all_cpus")?:continue;val b=point.optJSONArray("all_khz")?:continue;for(i in 0 until minOf(a.length(),b.length())){val f=b.optLong(i);if(f>0)groups.getOrPut("CPU "+a.optInt(i)){mutableListOf()}.add(f)}}
+    for((label,values) in groups){val counts=values.groupingBy{it}.eachCount().entries.sortedByDescending{it.value};Line(label+" · "+counts.take(3).joinToString(" / "){fmt(it.key/1000.0,0)+" MHz: "+fmt(it.value*100.0/values.size,0)+"%"});}
+    Line("Доля выборок, не аппаратный time-in-state.")
 }

@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) buffer Results {vec4 v[];} result;
+layout(push_constant) uniform Params {uint frame;} pc;
+void main(){
+ uint id=gl_GlobalInvocationID.x;
+ vec4 a=vec4(float(id&1023u)*.0001+float(pc.frame&255u)*.00001,.2,.3,.4);
+ vec4 b=a+vec4(.1,.2,.3,.4),m=vec4(.99991),x=vec4(.000031);
+ for(int i=0;i<256;i++){a=fma(a,m,x);b=fma(b,m,x);}
+ result.v[id]=a+b;
+}

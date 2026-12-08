@@ -9,12 +9,28 @@ android {
         applicationId 'com.devine.clusterbench'
         minSdk 29
         targetSdk 35
-        versionCode 5
-        versionName '0.4.0'
+        versionCode 6
+        versionName '0.5.0'
         ndk { abiFilters 'arm64-v8a' }
         externalNativeBuild { cmake { cppFlags '-std=c++17 -O3' } }
     }
     externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.22.1' } }
+    signingConfigs {
+        if (System.getenv('CB_KEYSTORE')) {
+            release {
+                storeFile file(System.getenv('CB_KEYSTORE'))
+                storePassword System.getenv('CB_KEY_PASSWORD')
+                keyAlias 'clusterbench'
+                keyPassword System.getenv('CB_KEY_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (System.getenv('CB_KEYSTORE')) signingConfig signingConfigs.release
+        }
+    }
     buildFeatures { compose true }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }

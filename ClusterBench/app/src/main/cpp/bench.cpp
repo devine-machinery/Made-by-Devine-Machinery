@@ -14,6 +14,8 @@
 #include <numeric>
 #include <cmath>
 #include <cerrno>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <string>
 #include <time.h>
 #include <sys/auxv.h>
@@ -40,6 +42,14 @@ bool benchStopped(){return stop_requested.load(std::memory_order_relaxed);}
 extern "C" JNIEXPORT jlong JNICALL Java_com_devine_clusterbench_MainActivity_gpuProgress(JNIEnv*,jclass){return gpu_progress.load(std::memory_order_relaxed);}
 extern "C" JNIEXPORT jboolean JNICALL Java_com_devine_clusterbench_MainActivity_dotSupported(JNIEnv*,jclass){return (getauxval(AT_HWCAP)&HWCAP_ASIMDDP)!=0;}
 __attribute__((target("dotprod"))) static uint32_t dot8(const int8_t* a,const int8_t* b){int32x4_t v=vdupq_n_s32(0);for(int x=0;x<256;x+=16)v=vdotq_s32(v,vld1q_s8(a+x),vld1q_s8(b+x));return static_cast<uint32_t>(vaddvq_s32(v));}
+__attribute__((target("fullfp16"))) static uint32_t halfBlock(uint32_t seed){
+    float16x8_t a=vdupq_n_f16((float16_t)(.1f+(seed&255)*.0001f)),b=vdupq_n_f16(.2),c=vdupq_n_f16(.3),d=vdupq_n_f16(.4);
+    auto m=vdupq_n_f16(.999),x=vdupq_n_f16(.0005);
+    for(int t=0;t<4096;t++){a=vfmaq_f16(x,a,m);b=vfmaq_f16(x,b,m);c=vfmaq_f16(x,c,m);d=vfmaq_f16(x,d,m);}
+    asm volatile("" : "+w"(a),"+w"(b),"+w"(c),"+w"(d));
+    return vgetq_lane_u16(vreinterpretq_u16_f16(vaddq_f16(vaddq_f16(a,b),vaddq_f16(c,d))),0);
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_devine_clusterbench_MainActivity_halfSupported(JNIEnv*,jclass){return (getauxval(AT_HWCAP)&HWCAP_ASIMDHP)!=0;}
 extern "C" JNIEXPORT jlong JNICALL Java_com_devine_clusterbench_MainActivity_progress(JNIEnv*,jclass) {uint64_t total=0; for(auto& c:live)total+=c.value.load(std::memory_order_relaxed);return static_cast<jlong>(total);}
 
 extern "C" JNIEXPORT jintArray JNICALL
@@ -67,7 +77,7 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
     {std::lock_guard<std::mutex> l(diagnosticMutex);diagnostics.clear();}
     const int n=env->GetArrayLength(mask);
     jlong out[4]={0,0,0,0};
-    if(n<1 || n>CPU_SETSIZE || ms<1000 || ms>60000 || mode<0 || mode>11) {out[2]=1;}
+    if((mode==15 && !(getauxval(AT_HWCAP)&HWCAP_ASIMDHP)) || n<1 || n>CPU_SETSIZE || ms<1000 || ms>60000 || mode<0 || (mode>16||mode==12)) {out[2]=1;}
     else {
         for(auto& c:live)c.value.store(0,std::memory_order_relaxed);
         std::vector<jint> cpus(n);
@@ -80,6 +90,7 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
         Clock::time_point start,deadline;
         for(int i=0;i<n;i++) {
             try { threads.emplace_back([&,i]{
+                setpriority(PRIO_PROCESS,0,-2); // best effort foreground worker priority, no privilege escalation
                 cpu_set_t one; CPU_ZERO(&one);
                 bool ok=cpus[i]>=0 && cpus[i]<CPU_SETSIZE;
                 if(ok) {
@@ -99,6 +110,8 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                     std::mt19937 rng(12345);std::shuffle(order.begin(),order.end(),rng);
                     for(size_t x=0;x<n;x++)chain[order[x]*16]=order[(x+1)%n]*16;
                 }catch(...){ok=false;}}
+                alignas(64) float matA[32*32],matB[32*32],matC[32*32];
+                if(mode==16){for(int x=0;x<1024;x++){matA[x]=(x%23-11)*.03125f;matB[x]=(x%17-8)*.0625f;matC[x]=0;}}
                 uint32_t latencyStart=0;
                 if(ok && mode>=6 && mode<=9){const volatile uint32_t* links=chain.data();for(size_t x=0;x<chain.size()/16;x++)latencyStart=links[latencyStart];}
                 if(!ok){diag(cpus[i],"setup/affinity validation",0);errors.fetch_add(1);}
@@ -167,7 +180,7 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                         }
                         count+=128*256;live[i].value.store(count,std::memory_order_relaxed);
                     }sink.fetch_xor(acc,std::memory_order_relaxed);
-                } else {
+                } else if(mode==11) {
                     // Atomic physics: hydrogenic 1s orbital quadrature, in atomic units.
                     // Integrand r^2 |R_1s|^2 = 4 r^2 exp(-2r), expectation of r.
                     double total=0;uint64_t cursor=0;
@@ -179,6 +192,50 @@ Java_com_devine_clusterbench_MainActivity_runNative(JNIEnv* env,jclass,jintArray
                         }
                         count+=1024;live[i].value.store(count,std::memory_order_relaxed);
                     }uint64_t bits;std::memcpy(&bits,&total,sizeof(bits));sink.fetch_xor(bits,std::memory_order_relaxed);
+                }
+                else if(mode==13) {
+                    // Independent integer and vector chains, continuous all-core mixed throughput.
+                    uint64_t a[8]={17,31,43,59,71,83,97,109};
+                    float32x4_t f[8];for(int x=0;x<8;x++)f[x]=vdupq_n_f32(.1f+x*.01f);
+                    auto mul=vdupq_n_f32(.99991f),bias=vdupq_n_f32(.000031f);
+                    while(!benchStopped()&&Clock::now()<deadline){
+                        for(int t=0;t<2048;t++){
+                            for(int x=0;x<8;x++){a[x]=(a[x]^(a[x]>>13))*0x9e3779b97f4a7c15ULL;f[x]=vfmaq_f32(bias,f[x],mul);}
+                        }
+                        asm volatile("" : "+w"(f[0]),"+w"(f[1]),"+w"(f[2]),"+w"(f[3]),"+w"(f[4]),"+w"(f[5]),"+w"(f[6]),"+w"(f[7]));
+                        count+=2048;live[i].value.store(count,std::memory_order_relaxed);
+                    }
+                    uint64_t check=0;for(auto x:a)check^=x;for(auto v:f)check^=vgetq_lane_u32(vreinterpretq_u32_f32(v),0);sink.fetch_xor(check);
+                } else if(mode==14) {
+                    // Packed signed 4-bit values, unpacked into int8 lanes before dot product.
+                    alignas(16) uint8_t a[128],b[128];alignas(16) int8_t x[256],y[256];
+                    for(int t=0;t<128;t++){a[t]=t*37+i;b[t]=t*19+3;}
+                    uint64_t acc=0;bool hw=(getauxval(AT_HWCAP)&HWCAP_ASIMDDP)!=0;
+                    while(!benchStopped()&&Clock::now()<deadline){
+                        for(int t=0;t<64;t++){
+                            a[t]^=uint8_t(acc+17);
+                            for(int n=0;n<128;n++){x[2*n]=int(a[n]&15)-8;x[2*n+1]=int(a[n]>>4)-8;y[2*n]=int(b[n]&15)-8;y[2*n+1]=int(b[n]>>4)-8;}
+                            if(hw)acc+=dot8(x,y);else{int32_t sum=0;for(int n=0;n<256;n++)sum+=x[n]*y[n];acc+=uint32_t(sum);}
+                        }
+                        count+=64*256;live[i].value.store(count,std::memory_order_relaxed);
+                    }sink.fetch_xor(acc);
+                } else if(mode==15) {
+                    uint64_t acc=0;
+                    while(!benchStopped()&&Clock::now()<deadline){
+                        acc^=halfBlock(uint32_t(acc)+i);count+=4096*8*4;live[i].value.store(count,std::memory_order_relaxed);
+                    }sink.fetch_xor(acc);
+                } else if(mode==16) {
+                    uint64_t check=0;
+                    while(!benchStopped()&&Clock::now()<deadline){
+                        for(int row=0;row<32;row++)for(int col=0;col<32;col+=4){
+                            float32x4_t v=vdupq_n_f32(0);
+                            for(int z=0;z<32;z++)v=vfmaq_n_f32(v,vld1q_f32(matB+z*32+col),matA[row*32+z]);
+                            vst1q_f32(matC+row*32+col,v);
+                        }
+                        asm volatile("" :: "r"(matC) : "memory");
+                        uint32_t bits;std::memcpy(&bits,matC+((count/32768)%1024),4);check^=bits;matA[(count/32768)%1024]=matC[(count/32768+7)%1024]*.01f;
+                        count+=32768;live[i].value.store(count,std::memory_order_relaxed);
+                    }sink.fetch_xor(check);
                 }
                 if(sched_getcpu()!=cpus[i]){diag(cpus[i],"final CPU differs",0);errors.fetch_add(1);}
                 cpu_set_t finalMask;CPU_ZERO(&finalMask);if(sched_getaffinity(0,sizeof(finalMask),&finalMask)!=0||CPU_COUNT(&finalMask)!=1||!CPU_ISSET(cpus[i],&finalMask)){diag(cpus[i],"final mask changed",0);errors.fetch_add(1);}
