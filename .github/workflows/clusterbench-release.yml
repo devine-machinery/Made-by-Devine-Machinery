@@ -1,5 +1,8 @@
 name: Signed ClusterBench release
 on:
+  push:
+    branches: [qcom-cluster-bench]
+    paths: ['ClusterBench/**', '.github/workflows/clusterbench-release.yml']
   workflow_dispatch:
 permissions:
   contents: write
@@ -47,9 +50,11 @@ jobs:
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK"
           cp "$APK" ClusterBench-release.apk
           sha256sum ClusterBench-release.apk > ClusterBench-release.apk.sha256
-          TAG=clusterbench-v0.5.0
+          VERSION=$(awk -F "'" '/versionName /{print $2; exit}' ClusterBench/app/build.gradle)
+          test -n "$VERSION"
+          TAG=clusterbench-v$VERSION
           if gh release view "$TAG" >/dev/null 2>&1; then echo "Release already exists; bump version before publishing"; exit 1; fi
-          gh release create "$TAG" ClusterBench-release.apk ClusterBench-release.apk.sha256 --target "$GITHUB_SHA" --title "ClusterBench 0.5.0" --notes "Signed ClusterBench release; Suite v2. First release key differs from older debug builds."
+          gh release create "$TAG" ClusterBench-release.apk ClusterBench-release.apk.sha256 --target "$GITHUB_SHA" --title "ClusterBench $VERSION" --notes "Signed ClusterBench release; Suite v2. First release key differs from older debug builds."
       - uses: actions/upload-artifact@v4
         with:
           name: ClusterBench-0.5.0-release
