@@ -1,7 +1,7 @@
 package com.devine.clusterbench;
 import java.net.*;
 import java.io.*;
-import java.security.*;
+import java.security.MessageDigest;
 import java.util.*;
 import android.content.Context;
 import android.content.pm.*;

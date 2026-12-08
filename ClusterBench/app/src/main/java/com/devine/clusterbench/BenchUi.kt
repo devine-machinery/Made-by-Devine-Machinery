@@ -9,6 +9,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -162,6 +166,7 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
                         if(canPublish&&!busy)Action("Опубликовать результат"){publicationPreview=!publicationPreview}
                         if(publicationPreview&&canPublish){Line("Публично: модель, SoC, версия прошивки и Android, метрики, балл и опциональный GPU. Без логов, серийного номера и полного отпечатка прошивки. GitHub покажет черновик Issue; отправку подтверждаешь сам.");Action("Открыть черновик GitHub"){a.publish(shown)}}
                     } }
+                    if(shown.optJSONObject("subscores")!=null)item { ScoreCards(shown.optJSONObject("subscores")!!) }
                     item { Panel {
                         Heading("Расшифровка")
                         ReportSummary(shown,data)
@@ -226,6 +231,21 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
     }
 }
 
+@Composable private fun ScoreCards(scores:JSONObject){
+    val tiles=listOf("cpu" to "CPU","memory" to "Memory","ai" to "AI · exp.","gpu" to "GPU · exp.","efficiency" to "Points / W","gpu_compute" to "Vulkan Compute")
+    Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
+        tiles.chunked(2).forEach{ pair->
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                pair.forEach{(key,label)->
+                    Card(modifier=Modifier.weight(1f),insideMargin=PaddingValues(14.dp)){
+                        Column(verticalArrangement=Arrangement.spacedBy(6.dp)){Line(label);Text(fmt(scores.num(key),0),fontSize=28.sp)}
+                    }
+                }
+            }
+        }
+        Line("AI/GPU — экспериментальные баллы; Efficiency — баллы на средний ватт всей сессии.")
+    }
+}
 @Composable private fun ReportSummary(j:JSONObject,data:List<JSONObject>){
     val sub=j.optJSONObject("subscores");if(sub!=null){listOf("cpu" to "CPU Score","memory" to "Memory Score","ai" to "AI Score · CPU, экспериментальный","gpu" to "GPU Score · экспериментальный","gpu_compute" to "Vulkan Compute","gpu_rt" to "Ray Query","efficiency" to "Efficiency · балл/Вт").forEach{(key,label)->Line(label+": "+fmt(sub.num(key),0))}}
     if(sub!=null&&sub.has("experimental_reference"))Line("AI/GPU: предварительные эталоны для новых нагрузок; при отсутствии обязательного теста — N/A.")
@@ -267,9 +287,22 @@ private fun sessionLabel(r:JSONObject):String=DateFormat.getDateTimeInstance(Dat
     val minY=if(scatter)xy.minOf{it.second} else minOf(0.0,xy.minOf{it.second})
     val maxY=xy.maxOf{it.second}
     val accent=MiuixTheme.colorScheme.primary
-    var expanded by remember { mutableStateOf(false) };var picked by remember(points,xKey,yKey){mutableIntStateOf(-1)}
-    Action(if(expanded)"Свернуть график" else "Увеличить график"){expanded=!expanded}
-    Canvas(Modifier.fillMaxWidth().height(if(expanded)360.dp else 132.dp).pointerInput(xy){detectTapGestures{p->val fraction=(p.x/size.width).coerceIn(0f,1f);val target=minX+(maxX-minX)*fraction;picked=xy.indices.minByOrNull{kotlin.math.abs(xy[it].first-target)}?:-1}}) {
+    var expanded by remember { mutableStateOf(false) }
+    Action("На весь экран"){expanded=true}
+    PlotCanvas(xy,xKey,yKey,scatter,minX,maxX,minY,maxY,accent,132.dp)
+    if(expanded)Dialog(onDismissRequest={expanded=false},properties=DialogProperties(usePlatformDefaultWidth=false)){
+        Card(modifier=Modifier.fillMaxSize(),insideMargin=PaddingValues(20.dp)){
+            Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)){
+                Heading("График · "+yKey)
+                Action("Закрыть"){expanded=false}
+                PlotCanvas(xy,xKey,yKey,scatter,minX,maxX,minY,maxY,accent,420.dp)
+            }
+        }
+    }
+}
+@Composable private fun PlotCanvas(xy:List<Pair<Double,Double>>,xKey:String,yKey:String,scatter:Boolean,minX:Double,maxX:Double,minY:Double,maxY:Double,accent:Color,height:androidx.compose.ui.unit.Dp){
+    var picked by remember(xy,xKey,yKey){mutableIntStateOf(-1)}
+    Canvas(Modifier.fillMaxWidth().height(height).pointerInput(xy){detectTapGestures{p->val fraction=(p.x/size.width).coerceIn(0f,1f);val target=minX+(maxX-minX)*fraction;picked=xy.indices.minByOrNull{kotlin.math.abs(xy[it].first-target)}?:-1}}) {
         val left=8.dp.toPx();val right=size.width-left;val top=8.dp.toPx();val bottom=size.height-top
         for(i in 0..4){val y=top+(bottom-top)*i/4;drawLine(Color.Gray.copy(alpha=.2f),Offset(left,y),Offset(right,y),1.dp.toPx())}
         val coords=xy.map{(x,y)->Offset(left+((x-minX)/(maxX-minX).coerceAtLeast(.0001)).toFloat()*(right-left),bottom-((y-minY)/(maxY-minY).coerceAtLeast(.0001)).toFloat()*(bottom-top))}
