@@ -1,8 +1,5 @@
 name: Signed ClusterBench release
 on:
-  push:
-    branches: [qcom-cluster-bench]
-    paths: ['ClusterBench/**', '.github/workflows/clusterbench-release.yml']
   workflow_dispatch:
 permissions:
   contents: write

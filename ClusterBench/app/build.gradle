@@ -30,6 +30,7 @@ android {
         release {
             minifyEnabled false
             if (System.getenv('CB_KEYSTORE')) signingConfig signingConfigs.release
+            else if (System.getenv('CB_TEMP_RELEASE') == 'true') signingConfig signingConfigs.debug
         }
     }
     buildFeatures { compose true }
